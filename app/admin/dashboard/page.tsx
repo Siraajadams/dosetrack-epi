@@ -18,7 +18,7 @@ const modules: {key: Tab; icon: string; title: string; description: string}[] = 
   {key:"roles",icon:"🛡️",title:"Roles and Permissions",description:"Review shared account roles and access"},
   {key:"catalogue",icon:"💉",title:"Vaccine Catalogue",description:"Correct product names and ICNs; review vial rules"},
   {key:"schedule",icon:"📅",title:"EPI Schedule",description:"Schedule configuration status"},
-  {key:"reports",icon:"📊",title:"National Reports",description:"Monthly vaccine usage by clinic, province or nationally"},
+  {key:"reports",icon:"📊",title:"National Reports",description:"Usage, age and gender, monthly trends and cold-chain monitoring"},
   {key:"stock",icon:"📦",title:"National Stock Overview",description:"Vaccine inventory across clinics"},
   {key:"settings",icon:"⚙️",title:"System Settings",description:"Review account and configuration status"},
 ];
@@ -78,6 +78,7 @@ export default function AdminDashboardPage(){
   const [reportSite,setReportSite]=useState("");
   const [groupBy,setGroupBy]=useState<"clinic"|"province"|"national">("clinic");
   const [reportReady,setReportReady]=useState(false);
+  const [reportMode,setReportMode]=useState<ReportMode>("summary");
   const [registrationEdit,setRegistrationEdit]=useState<Staff|null>(null);
   const [registrationNumber,setRegistrationNumber]=useState("");
   const [registrationReason,setRegistrationReason]=useState("");
@@ -142,7 +143,9 @@ export default function AdminDashboardPage(){
   }
   async function report(e:FormEvent){
     e.preventDefault();if(busy)return;setBusy(true);clearReport();
-    try{const {data,error:e}=await supabase.rpc("epi_admin_monthly_usage",{p_month:month+"-01",p_province:reportProvince||null,p_site_id:reportSite||null,p_group_by:groupBy});if(e)throw new Error(e.message);setRows(data as DataRow[]);setReportReady(true);}
+    try{const scope={p_month:month+"-01",p_province:reportProvince||null,p_site_id:reportSite||null};
+      const name=reportMode==="summary"?"epi_admin_monthly_usage":reportMode==="cold"?"epi_admin_cold_chain_report":"epi_admin_usage_analytics";
+      const {data,error:e}=await supabase.rpc(name,reportMode==="cold"?scope:{...scope,p_group_by:groupBy});if(e)throw new Error(e.message);if(!Array.isArray(data))throw new Error("Unexpected report response");setRows(data as DataRow[]);setReportReady(true);}
     catch(e){setError(e instanceof Error?e.message:"Unable to load report");}finally{setBusy(false);}
   }
   function exportCsv(){
@@ -208,19 +211,21 @@ export default function AdminDashboardPage(){
           <div style={{overflowX:"auto"}}><table style={ui.table}><thead><tr>{["ICN","Product","Stock unit","Doses/unit","Active","Open vial minutes","Vial rules verified","Reference","Action"].map(h=><th key={h} style={ui.cell}>{h}</th>)}</tr></thead><tbody>{rows.filter(r=>match(String(r.name||""),String(r.icn||""))).map(r=><tr key={String(r.id)}>{[r.icn,r.name,r.stock_unit,r.doses_per_unit,r.active,r.open_vial_minutes,r.vial_rules_verified,r.vial_rules_reference].map((v,i)=><td key={i} style={ui.cell}>{display(v)}</td>)}<td style={ui.cell}><button style={ui.secondary} disabled={busy} onClick={()=>{setProductEdit(r);setProductName(String(r.name||""));setProductIcn(String(r.icn||""));setProductReason("");window.scrollTo({top:0,behavior:"smooth"});}}>Edit</button></td></tr>)}</tbody></table></div><button style={ui.secondary} disabled={busy||!rows.length} onClick={exportCsv}>Export catalogue CSV</button></section>}
         {tab==="schedule"&&<section style={ui.panel}><h3>Schedule configuration not connected</h3><p>No dedicated EPI schedule table was present in the supplied schema. The existing administration workflow accepts the next appointment date. This module will require a versioned, clinically verified schedule and integration with that workflow before automatic scheduling is enabled.</p></section>}
         {tab==="reports"&&<section style={ui.panel}>
-          <h3>Monthly vaccine usage report</h3>
+          <h3>National reporting centre</h3>
+          <div style={{...ui.row,marginBottom:18}}>{adminReportModes.map(([value,label])=><button key={value} type="button" style={reportMode===value?ui.btn:ui.secondary} disabled={busy} aria-pressed={reportMode===value} onClick={()=>{setReportMode(value);clearReport();}}>{label}</button>)}</div>
           <form onSubmit={report}>
             <div style={ui.grid}>
-              <label><span style={ui.label}>Reporting month</span><input type="month" required style={ui.field} value={month} disabled={busy} onChange={e=>{setMonth(e.target.value);clearReport();}}/></label>
+              <label><span style={ui.label}>Reporting month</span><input type="month" required max={dateToday().slice(0,7)} style={ui.field} value={month} disabled={busy} onChange={e=>{setMonth(e.target.value);clearReport();}}/></label>
               <label><span style={ui.label}>Province</span><select style={ui.field} value={reportProvince} disabled={busy} onChange={e=>{setReportProvince(e.target.value);setReportSite("");clearReport();}}><option value="">All provinces</option>{reportProvinces.map(v=><option key={v} value={v}>{v}</option>)}</select></label>
               <label><span style={ui.label}>Clinic</span><select style={ui.field} value={reportSite} disabled={busy} onChange={e=>{setReportSite(e.target.value);clearReport();}}><option value="">All clinics</option>{reportSites.map(s=><option key={s.id} value={s.id}>{s.site_name} — {s.province||"Not recorded"}</option>)}</select></label>
-              <label><span style={ui.label}>Group report by</span><select style={ui.field} value={groupBy} disabled={busy} onChange={e=>{setGroupBy(e.target.value as typeof groupBy);clearReport();}}><option value="clinic">Clinic</option><option value="province">Province totals</option><option value="national">Combined totals</option></select></label>
+              <label><span style={ui.label}>Group report by</span><select style={ui.field} value={groupBy} disabled={busy||reportMode==="cold"} onChange={e=>{setGroupBy(e.target.value as typeof groupBy);clearReport();}}><option value="clinic">Clinic</option><option value="province">Province totals</option><option value="national">Combined totals</option></select></label>
             </div>
-            <div style={ui.row}><button style={ui.btn} disabled={busy}>Run usage report</button><button type="button" style={ui.secondary} disabled={busy||!reportReady||!rows.length} onClick={exportCsv}>Export CSV</button></div>
+            <div style={ui.row}><button style={ui.btn} disabled={busy}>Run report</button>{reportMode==="summary"&&<button type="button" style={ui.secondary} disabled={busy||!reportReady||!rows.length} onClick={exportCsv}>Export CSV</button>}</div>
           </form>
-          {reportReady&&<><div style={ui.grid}>{[["Total doses administered",rows.reduce((sum,r)=>sum+Number(r.doses||0),0)],["Administration records",rows.reduce((sum,r)=>sum+Number(r.administration_records||0),0)]].map(([label,n])=><div style={ui.panel} key={label}><p style={ui.muted}>{label}</p><h2>{n}</h2></div>)}</div><p><strong>{month}</strong> | {reportProvince||"All provinces"} | {reportSite?nameOf(reportSite):"All clinics"}</p><Table columns={reportColumns} rows={rows}/>{!rows.length&&<p>No vaccine administrations were recorded for this selection.</p>}</>}
+          {reportReady&&reportMode==="summary"&&<><div style={ui.grid}>{[["Total doses administered",rows.reduce((sum,r)=>sum+Number(r.doses||0),0)],["Administration records",rows.reduce((sum,r)=>sum+Number(r.administration_records||0),0)]].map(([label,n])=><div style={ui.panel} key={label}><p style={ui.muted}>{label}</p><h2>{n}</h2></div>)}</div><p><strong>{month}</strong> | {reportProvince||"All provinces"} | {reportSite?nameOf(reportSite):"All clinics"}</p><Table columns={reportColumns} rows={rows}/>{!rows.length&&<p>No vaccine administrations were recorded for this selection.</p>}</>}
+          {reportReady&&reportMode!=="summary"&&<AdminAnalytics key={`${reportMode}:${month}:${reportProvince}:${reportSite}:${groupBy}`} mode={reportMode} rows={rows} month={month} province={reportProvince||"All provinces"} clinic={reportSite?nameOf(reportSite):"All clinics"} groupBy={groupBy}/>}
           {!reportReady&&!busy&&<p style={ui.muted}>Select your month and reporting scope, then run the report.</p>}
-          <p style={ui.muted}>Usage is the quantity of recorded administrations during the selected calendar month (South African local time). This is not stock received, stock wasted, unique patients or population coverage. Clinics with no recorded administrations do not appear in the detail rows. Historical records use the clinic’s current province. No patient identifiers are returned.</p>
+          {reportMode!=="cold"&&<p style={ui.muted}>Usage is the quantity of recorded administrations during the selected calendar month (South African local time). This is not stock received, stock wasted, unique patients or population coverage. Clinics with no recorded administrations do not appear in the detail rows. Historical records use the clinic’s current province. No patient identifiers are returned.</p>}
         </section>}
         {tab==="stock"&&<section style={ui.panel}>
           <button style={ui.secondary} disabled={busy} onClick={()=>void open("stock")}>Refresh stock overview</button>
@@ -231,4 +236,64 @@ export default function AdminDashboardPage(){
       <footer style={{...ui.muted,textAlign:"center",padding:20}}>DoseTrack EPI | National Administration</footer>
     </div>
   </main>;
+}
+
+
+type ReportMode="summary"|"weekly"|"demographic"|"trend"|"cold";
+const adminReportModes:[ReportMode,string][]=[["summary","Monthly usage"],["weekly","Weekly KESS usage"],["demographic","Age & gender"],["trend","12-month trends"],["cold","Cold chain"]];
+const adminAges=["0–<1 year","1–5 years","6–10 years","11 years","12–16 years","17–19 years","20+ years","Unknown"];
+const adminGenders=["Male","Female","Other","Unknown"];
+const adminStatuses=["Normal","Too cold","Freezing risk","Overheating","Invalid / missing"];
+const sval=(v:unknown)=>v==null?"":String(v);
+const nval=(v:unknown)=>Number(v)||0;
+const adminDose=(r:DataRow)=>nval(r.doses_administered);
+function adminMonths(month:string){const [y,m]=month.split("-").map(Number);return Array.from({length:12},(_,i)=>new Date(Date.UTC(y,m-12+i,1)).toISOString().slice(0,7));}
+function adminReportCsv(filename:string,rows:DataRow[],columns:[string,string][],metadata:DataRow){
+ const cols:[string,string][]=[...columns,...Object.keys(metadata).map(k=>[k,k.replace(/_/g," ")] as [string,string])];
+ const q=(x:unknown)=>{let v=sval(x);if(typeof x!=="number"&&/^[\s]*[=+\-@\t\r]/.test(v))v="'"+v;return '"'+v.replace(/"/g,'""')+'"';};
+ const csv=[cols.map(([,l])=>q(l)).join(","),...rows.map(r=>cols.map(([k])=>q(({...r,...metadata})[k])).join(","))].join("\r\n");
+ const url=URL.createObjectURL(new Blob(["\ufeff",csv],{type:"text/csv;charset=utf-8"}));const a=document.createElement("a");a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+function AdminAnalytics({mode,rows,month,province,clinic,groupBy}:{mode:Exclude<ReportMode,"summary">;rows:DataRow[];month:string;province:string;clinic:string;groupBy:string}){
+ const [product,setProduct]=useState("");const [age,setAge]=useState("");const [gender,setGender]=useState("");const [funding,setFunding]=useState("");const [equipment,setEquipment]=useState("");const [status,setStatus]=useState("");
+ const products=Array.from(new Map(rows.map(r=>[sval(r.product_id),sval(r.product_name)]))).sort((a,b)=>a[1].localeCompare(b[1]));
+ const funds=Array.from(new Set(rows.map(r=>sval(r.funding_source)))).sort();
+ const equipmentOptions=Array.from(new Map(rows.map(r=>[JSON.stringify([r.site_id,r.equipment]),`${sval(r.site_name)} · ${sval(r.equipment)}`]))).sort((a,b)=>a[1].localeCompare(b[1]));
+ const months=adminMonths(month);
+ const filtered=rows.filter(r=>!product||r.product_id===product).filter(r=>!age||r.age_group===age).filter(r=>!gender||r.gender===gender).filter(r=>!funding||r.funding_source===funding);
+ const current=filtered.filter(r=>r.report_month===month);
+ const scopeCols:[string,string][]=groupBy==="national"?[]:groupBy==="province"?[["province","Province"]]:[["province","Province"],["site_name","Clinic"]];
+ const productCols:[string,string][]=[["icn","ICN"],["product_name","Vaccine / medication"],["dose_number","Dose number"],["funding_source","Funding"]];
+ const map=new Map<string,DataRow>();
+ const isTrend=mode==="trend";
+ for(const r of (isTrend?filtered:current)){
+   const key=JSON.stringify([r.site_id,r.province,r.product_id,r.dose_number,r.funding_source,...(mode==="demographic"?[r.age_group]:[])]);
+   const seed:DataRow={province:r.province,site_name:r.site_name,icn:r.icn,product_name:r.product_name,dose_number:r.dose_number,funding_source:r.funding_source,report_month:month,total:0};
+   if(mode==="weekly")for(let i=1;i<=5;i++)seed[`week_${i}`]=0;
+   if(mode==="demographic"){seed.age_group=r.age_group;for(const g of adminGenders)seed[g]=0;}
+   if(isTrend)for(const m of months)seed[m]=0;
+   const out=map.get(key)||seed;const column=mode==="weekly"?`week_${r.week_number}`:mode==="demographic"?(adminGenders.includes(sval(r.gender))?sval(r.gender):"Unknown"):sval(r.report_month);
+   out[column]=nval(out[column])+adminDose(r);out.total=nval(out.total)+adminDose(r);map.set(key,out);
+ }
+ let tableRows=Array.from(map.values()).sort((a,b)=>sval(a.province).localeCompare(sval(b.province))||sval(a.site_name).localeCompare(sval(b.site_name))||sval(a.product_name).localeCompare(sval(b.product_name))||nval(a.dose_number)-nval(b.dose_number)||adminAges.indexOf(sval(a.age_group))-adminAges.indexOf(sval(b.age_group)));
+ let columns:[string,string][]=[...scopeCols,...(!isTrend?[["report_month","Month"] as [string,string]]:[]),...productCols,...(mode==="weekly"?Array.from({length:5},(_,i)=>[`week_${i+1}`,`Week ${i+1}`] as [string,string]):mode==="demographic"?[["age_group","Age group"] as [string,string],...adminGenders.map(g=>[g,g] as [string,string])]:months.map(m=>[m,m] as [string,string])),["total","Total"]];
+ const coldRows=rows.filter(r=>!equipment||JSON.stringify([r.site_id,r.equipment])===equipment).filter(r=>!status||r.status===status);
+ if(mode==="cold"){
+   columns=[["province","Province"],["site_name","Clinic"],["equipment","Fridge / equipment"],["temperature_c","Temperature °C"],["status","Status"],["recorded_local","Recorded (SAST)"],["notes","Observations"],["action_taken","Corrective action"]];
+   tableRows=coldRows.map(r=>({...r,recorded_local:new Date(sval(r.recorded_at)).toLocaleString("en-ZA",{timeZone:"Africa/Johannesburg"})}));
+ }
+ const total=current.reduce((n,r)=>n+adminDose(r),0);
+ const monthlyTotals=months.map(m=>({m,n:filtered.filter(r=>r.report_month===m).reduce((n,r)=>n+adminDose(r),0)}));const peak=Math.max(1,...monthlyTotals.map(x=>x.n));
+ const select=(label:string,value:string,set:(v:string)=>void,opts:[string,string][]) => <label><span style={ui.label}>{label}</span><select style={ui.field} value={value} onChange={e=>set(e.target.value)}><option value="">All</option>{opts.map(([v,l])=><option key={v} value={v}>{l}</option>)}</select></label>;
+ const opts=(a:string[]):[string,string][]=>a.map(v=>[v,v]);
+ const metadata:DataRow={selected_month:month,selected_province:province,selected_clinic:clinic,grouping:mode==="cold"?"Clinic / equipment":groupBy,...(mode==="cold"?{equipment_filter:equipmentOptions.find(([v])=>v===equipment)?.[1]||"All",status_filter:status||"All"}:{product_filter:products.find(([v])=>v===product)?.[1]||"All",age_filter:age||"All",gender_filter:gender||"All",funding_filter:funding||"All"})};
+ function printReport(){
+   const win=window.open("","_blank","width=1100,height=800");if(!win){window.alert("Allow pop-ups or export CSV.");return;}win.opener=null;
+   const esc=(v:unknown)=>sval(v).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]||c));
+   win.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>DoseTrack EPI report</title><style>@page{size:A4 landscape;margin:10mm}body{font:11px Arial}table{border-collapse:collapse;width:100%}th,td{border:1px solid #ccc;padding:5px;text-align:left}thead{display:table-header-group}tr{break-inside:avoid}@media print{button{display:none}}</style></head><body><h1>${esc(adminReportModes.find(([v])=>v===mode)?.[1])}</h1><p>${Object.entries(metadata).map(([k,v])=>esc(k+": "+v)).join(" | ")}</p><table><thead><tr>${columns.map(([,l])=>`<th>${esc(l)}</th>`).join("")}</tr></thead><tbody>${tableRows.map(r=>`<tr>${columns.map(([k])=>`<td>${esc(r[k])}</td>`).join("")}</tr>`).join("")}</tbody></table><button onclick="window.print()">Print / Save PDF</button></body></html>`);win.document.close();win.focus();
+ }
+ return <div style={{marginTop:22}}><p><strong>{month}</strong> | {province} | {clinic}</p><div style={ui.grid}>{mode==="cold"?<>{select("Fridge / equipment",equipment,setEquipment,equipmentOptions)}{select("Temperature status",status,setStatus,opts(adminStatuses))}</>:<>{select("Product",product,setProduct,products)}{select("Age group",age,setAge,opts(adminAges))}{select("Gender",gender,setGender,opts(adminGenders))}{select("Funding",funding,setFunding,opts(funds))}</>}</div>
+ {mode==="cold"?<><div style={ui.grid}>{adminStatuses.map(x=><div key={x} style={ui.panel}><p>{x}</p><h2 style={{color:x==="Normal"?"#15803d":x==="Overheating"||x==="Freezing risk"?"#b91c1c":"#92400e"}}>{coldRows.filter(r=>r.status===x).length}</h2></div>)}</div><p style={ui.muted}>Manual refrigerator readings; 2–8°C is the standard monitoring range. Product-specific protocols take precedence. Excursion counts are readings, not separate incidents. No automatic quarantine, release or alarms. Review observations before exporting; do not distribute personal information.</p></>:<><div style={ui.grid}><div style={ui.panel}><p>Administered quantities in selected month</p><h2>{total.toLocaleString("en-ZA")}</h2></div><div style={ui.panel}><p>Administration records</p><h2>{current.reduce((n,r)=>n+nval(r.administration_records),0).toLocaleString("en-ZA")}</h2></div></div><p style={ui.muted}>Age on administration date. Weeks: days 1–7, 8–14, 15–21, 22–28, 29–end. Draft KESS format; verify official definitions. No unique patient or coverage counts.</p></>}
+ {isTrend&&<div style={{marginBottom:20}}>{monthlyTotals.map(({m,n})=><div key={m} style={{display:"grid",gridTemplateColumns:"80px 1fr 70px",gap:8,margin:"8px 0",alignItems:"center"}}><span>{m}</span><div style={{background:"#e2e8f0",height:16,borderRadius:4}}><div style={{height:16,width:`${100*n/peak}%`,background:"#087e89",borderRadius:4}}/></div><strong>{n}</strong></div>)}</div>}
+ <Table columns={columns} rows={tableRows}/><div style={{...ui.row,marginTop:18}}><button type="button" style={ui.secondary} disabled={!tableRows.length} onClick={()=>adminReportCsv(`EPI-national-${month}-${mode}.csv`,tableRows,columns,metadata)}>Export Excel-compatible CSV</button><button type="button" style={ui.secondary} disabled={!tableRows.length} onClick={printReport}>Print / Save PDF</button></div></div>;
 }
