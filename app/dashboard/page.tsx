@@ -1,250 +1,267 @@
--- DoseTrack EPI: session-end control; no product activation.
--- Corrected migration: persist session_end_at with the open-vial record.
--- Based on exported epi_open_vial(uuid) definition (CSV 46).
--- Apply in staging first. Back up the original RPC definition and grants.
-BEGIN;
+"use client";
+import { useEffect, useRef, useState, type CSSProperties, type FormEvent } from "react";
+import { useRouter } from "next/navigation";
+import { supabase } from "../../lib/supabase";
 
-ALTER TABLE public.epi_open_vials
-    ADD COLUMN IF NOT EXISTS session_end_at timestamptz;
-
-CREATE OR REPLACE FUNCTION public.epi_open_vial_with_session(p_batch_id uuid, p_session_end_at timestamptz)
- RETURNS uuid
- LANGUAGE plpgsql
- SECURITY DEFINER
- SET search_path TO ''
-AS $function$
-DECLARE
-    v_batch record;
-    v_product record;
-    v_balance bigint;
-    v_vial_id uuid;
-    v_opened_at timestamptz;
-    v_discard_at timestamptz;
-
-BEGIN
-
-    IF auth.uid() IS NULL THEN
-        RAISE EXCEPTION 'Authentication required';
-    END IF;
-
-    -- Lock batch to prevent concurrent deductions
-    SELECT *
-    INTO v_batch
-    FROM public.epi_stock_batches
-    WHERE id = p_batch_id
-    FOR UPDATE;
-
-    IF NOT FOUND THEN
-        RAISE EXCEPTION 'Stock batch not found';
-    END IF;
-
-    IF public.epi_has_access(v_batch.site_id)
-       IS NOT TRUE THEN
-        RAISE EXCEPTION 'Clinic access denied';
-    END IF;
-
-    SELECT *
-    INTO v_product
-    FROM public.epi_products
-    WHERE id = v_batch.product_id
-    FOR SHARE;
-
-    IF v_product.active IS NOT TRUE THEN
-        RAISE EXCEPTION 'Product is inactive';
-    END IF;
-
-    IF v_product.stock_unit <> 'vial'
-       OR v_product.doses_per_unit <= 1 THEN
-        RAISE EXCEPTION
-            'Product is not a multi-dose vial';
-    END IF;
-
-    IF v_product.vial_rules_verified IS NOT TRUE
-       OR v_product.open_vial_minutes IS NULL
-       OR NULLIF(trim(
-           v_product.vial_rules_reference
-       ), '') IS NULL THEN
-
-        RAISE EXCEPTION
-            'Vaccine discard rules not verified';
-
-    END IF;
-
-    IF v_batch.expiry_date IS NULL
-       OR v_batch.expiry_date <
-          (now() AT TIME ZONE 'Africa/Johannesburg')::date
-    THEN
-        RAISE EXCEPTION 'Batch expired or expiry unknown';
-    END IF;
-
-    -- Calculate unopened stock
-    SELECT COALESCE(
-        SUM(
-            CASE
-                WHEN movement_type IN (
-                    'opening',
-                    'received',
-                    'transfer_in'
-                )
-                THEN quantity
-
-                WHEN movement_type IN (
-                    'opened',
-                    'used',
-                    'wasted',
-                    'transfer_out'
-                )
-                THEN -quantity
-
-                ELSE 0
-            END
-        ), 0
-    )
-    INTO v_balance
-    FROM public.epi_stock_movements
-    WHERE batch_id = p_batch_id;
-
-    IF v_balance < 1 THEN
-        RAISE EXCEPTION 'Insufficient unopened stock';
-    END IF;
-
-    -- Recheck the time after acquiring locks.
-    v_opened_at := clock_timestamp();
-
-    IF v_batch.expiry_date <
-       (v_opened_at AT TIME ZONE 'Africa/Johannesburg')::date THEN
-        RAISE EXCEPTION 'Batch expired';
-    END IF;
-
-    IF v_product.open_vial_minutes <= 0 THEN
-        RAISE EXCEPTION 'Invalid verified discard duration';
-    END IF;
-
-    -- Session-bound products: a same-day, future session end is mandatory.
-    IF v_product.icn IN ('3201252', '3203220') THEN
-        IF p_session_end_at IS NULL THEN
-            RAISE EXCEPTION 'Immunisation session end required';
-        END IF;
-        IF (p_session_end_at AT TIME ZONE 'Africa/Johannesburg')::date
-           IS DISTINCT FROM
-           (v_opened_at AT TIME ZONE 'Africa/Johannesburg')::date THEN
-            RAISE EXCEPTION 'Session end must be on the same local date';
-        END IF;
-    END IF;
-
-    IF p_session_end_at IS NOT NULL
-       AND p_session_end_at <= v_opened_at THEN
-        RAISE EXCEPTION 'Session end must be in the future';
-    END IF;
-
-    -- Calculate maximum discard deadline
-    v_discard_at := LEAST(
-        v_opened_at + make_interval(
-            mins => v_product.open_vial_minutes
-        ),
-        (
-            (v_batch.expiry_date + 1)::timestamp
-            AT TIME ZONE 'Africa/Johannesburg'
-        )
-    );
-
-    IF p_session_end_at IS NOT NULL THEN
-        v_discard_at := LEAST(v_discard_at, p_session_end_at);
-    END IF;
-
-    IF v_product.icn IN ('3201252', '3203220') THEN
-        v_discard_at := LEAST(v_discard_at,
-                              v_opened_at + interval '6 hours');
-    ELSIF v_product.icn = '3203131' THEN
-        v_discard_at := LEAST(v_discard_at,
-                              v_opened_at + interval '28 days');
-    END IF;
-
-    -- Create open-vial record
-    INSERT INTO public.epi_open_vials (
-        site_id,
-        product_id,
-        batch_id,
-        total_doses,
-        opened_at,
-        session_end_at,
-        discard_at,
-        opened_by,
-        status
-    )
-    VALUES (
-        v_batch.site_id,
-        v_batch.product_id,
-        p_batch_id,
-        v_product.doses_per_unit,
-        v_opened_at,
-        p_session_end_at,
-        v_discard_at,
-        auth.uid(),
-        'OPEN'
-    )
-    RETURNING id INTO v_vial_id;
-
-    -- Deduct one unopened vial
-    INSERT INTO public.epi_stock_movements (
-        site_id,
-        product_id,
-        batch_id,
-        movement_type,
-        quantity,
-        created_by,
-        reference,
-        reason
-    )
-    VALUES (
-        v_batch.site_id,
-        v_batch.product_id,
-        p_batch_id,
-        'opened',
-        1,
-        auth.uid(),
-        v_vial_id::text,
-        'Multi-dose vial opened'
-    );
-
-    RETURN v_vial_id;
-
-END;
-$function$;
-
--- Existing callers remain compatible, but session-bound vaccines cannot
--- be opened without the mandatory session-end timestamp.
-CREATE OR REPLACE FUNCTION public.epi_open_vial(p_batch_id uuid)
-RETURNS uuid
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path TO ''
-AS $function$
-BEGIN
-    RETURN public.epi_open_vial_with_session(p_batch_id, NULL::timestamptz);
-END;
-$function$;
-
-REVOKE ALL ON FUNCTION public.epi_open_vial_with_session(uuid,timestamptz)
-FROM PUBLIC, anon;
-GRANT EXECUTE ON FUNCTION public.epi_open_vial_with_session(uuid,timestamptz)
-TO authenticated;
-
-NOTIFY pgrst, 'reload schema';
-
-COMMIT;
-
--- Read-only verification.
-SELECT icn, name, active, vial_rules_verified, open_vial_minutes
-FROM public.epi_products
-WHERE icn IN ('3201252','3203220','3203131')
-ORDER BY name;
-
--- Confirm that both the dashboard column and the new RPC exist.
-SELECT
-  EXISTS (SELECT 1 FROM information_schema.columns
-          WHERE table_schema = 'public' AND table_name = 'epi_open_vials'
-          AND column_name = 'session_end_at'
-          AND data_type = 'timestamp with time zone') AS session_column_ready,
-  to_regprocedure('public.epi_open_vial_with_session(uuid,timestamptz)')
-      IS NOT NULL AS session_function_ready;
+type Row = Record<string, any>;
+type Module = "home" | "register" | "patients" | "administer" | "appointments" | "receive" | "balance" | "vials" | "waste" | "reorder" | "transfer" | "cold" | "kess";
+const clinical = [["register","👶","Register Patient","Register patients and caregivers"],["patients","🔍","Search Patients","Find patients and immunisation records"],["administer","💉","Administer Vaccine","Record vaccine administration"],["appointments","📅","Appointments","Manage immunisation follow-up visits"]] as const;
+const inventory = [["receive","📦","Stock Received","Receive vaccines and consumables"],["balance","📊","Stock Balance","View available stock and batch balances"],["vials","🧪","Open Vials","Manage multi-dose vaccine vials"],["waste","🗑️","Stock Wastage","Record unopened stock wastage"],["reorder","📋","Stock Reorder","Prepare vaccine stock orders"],["transfer","🔄","Stock Transfers","Create inter-clinic transfer requests"],["cold","🌡️","Cold Chain","Record storage temperatures"],["kess","📈","KESS Reporting","Monthly usage and stock reconciliation"]] as const;
+const modules = [...clinical,...inventory];
+const today = () => {
+ const parts = new Intl.DateTimeFormat("en-CA",{timeZone:"Africa/Johannesburg",year:"numeric",month:"2-digit",day:"2-digit"}).formatToParts(new Date());
+ const part = (name:string) => parts.find(p=>p.type===name)?.value || "";
+ return `${part("year")}-${part("month")}-${part("day")}`;
+};
+function patientAge(dob: string, asOf = today()): string {
+ if (!/^\d{4}-\d{2}-\d{2}$/.test(dob) || dob > asOf) return "—";
+ const birth = new Date(dob+"T00:00:00Z"), now = new Date(asOf+"T00:00:00Z");
+ if (!Number.isFinite(birth.getTime()) || birth.toISOString().slice(0,10)!==dob || !Number.isFinite(now.getTime())) return "—";
+ let months = (now.getUTCFullYear()-birth.getUTCFullYear())*12 + now.getUTCMonth()-birth.getUTCMonth();
+ const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth()+1, 0)).getUTCDate();
+ if(now.getUTCDate()<Math.min(birth.getUTCDate(),monthEnd)) months--;
+ if(months<1) { const days=Math.floor((now.getTime()-birth.getTime())/86400000); return `${days} ${days===1?"day":"days"}`; }
+ const years=Math.floor(months/12), remaining=months%12;
+ return years ? `${years} ${years===1?"year":"years"}, ${remaining} ${remaining===1?"month":"months"}` : `${months} ${months===1?"month":"months"}`;
+}
+// South African identity numbers encode YYMMDD in their first six digits.
+// Return all plausible non-future dates because the century is not encoded.
+function saIdBirthDates(raw: string, asOf = today()): string[] {
+ const id = raw.replace(/\s/g, "");
+ if (!/^\d{13}$/.test(id)) return [];
+ const sum = [...id].reduce((total, digit, index) => {
+  const n = Number(digit) * (index % 2 === 1 ? 2 : 1);
+  return total + (n > 9 ? n - 9 : n);
+ }, 0);
+ if (sum % 10 !== 0) return [];
+ const yy = Number(id.slice(0, 2));
+ const mm = Number(id.slice(2, 4));
+ const dd = Number(id.slice(4, 6));
+ const century = Math.floor(Number(asOf.slice(0, 4)) / 100) * 100;
+ return [century + yy, century - 100 + yy].flatMap(year => {
+  const value = `${year}-${id.slice(2, 4)}-${id.slice(4, 6)}`;
+  const date = new Date(Date.UTC(year, mm - 1, dd));
+  return date.getUTCFullYear() === year && date.getUTCMonth() === mm - 1 &&
+    date.getUTCDate() === dd && value <= asOf ? [value] : [];
+ });
+}
+const ctl:CSSProperties={width:"100%",padding:11,border:"1px solid #cbd5e1",borderRadius:8,boxSizing:"border-box",background:"white",color:"#183646",fontSize:14};
+const button:CSSProperties={background:"#075762",color:"white",padding:"11px 17px",border:0,borderRadius:8,cursor:"pointer",fontWeight:600};
+const secondary:CSSProperties={...button,background:"#eef5f5",color:"#075762",border:"1px solid #cbd5e1"};
+const panel:CSSProperties={padding:22,border:"1px solid #e0e7eb",borderRadius:15,background:"white",marginBottom:18};
+const grid:CSSProperties={display:"grid",gridTemplateColumns:"repeat(auto-fit,minmax(min(100%,220px),1fr))",gap:15};
+const muted:CSSProperties={color:"#526575",fontSize:14,lineHeight:1.6};
+const relationshipOptions = ["Mother","Father","Parent","Grandmother","Grandfather","Grandparent","Legal guardian","Foster parent","Aunt","Uncle","Sibling","Other caregiver"];
+const allergyOptions = ["No known allergies","Unknown","Vaccine allergy","Medication allergy","Food allergy","Latex allergy","Multiple allergies","Other allergy"];
+const dateFields = ["date_of_birth","expiry_date","date","next_appointment_date"];
+const str=(v:any)=>v==null?"":String(v);
+const label=(p:Row)=>`${p.first_name} ${p.surname} · ${p.patient_clinic_id || p.patient_id}`;
+const batchLabel=(b:Row)=>`${b.product_name} · ${b.batch_number} · ${b.funding_source} · exp ${b.expiry_date} · ${b.closing_balance} ${b.stock_unit}`;
+const display=(x:any)=>x==null?"—":typeof x==="boolean"?(x?"Yes":"No"):String(x);
+function Table({rows,cols}:{rows:Row[];cols:string[]}) {return <div style={{overflowX:"auto"}}><table style={{width:"100%",borderCollapse:"collapse",fontSize:13,textAlign:"left"}}><thead><tr>{cols.map(c=><th key={c} style={{padding:11,background:"#eef5f5",whiteSpace:"nowrap"}}>{c.replace(/_/g," ")}</th>)}</tr></thead><tbody>{rows.map((r,i)=><tr key={i}>{cols.map(c=><td key={c} style={{padding:11,borderBottom:"1px solid #e2e8f0",whiteSpace:"pre-wrap"}}>{display(r[c])}</td>)}</tr>)}</tbody></table>{!rows.length&&<p style={muted}>No records found.</p>}</div>}
+function downloadCsv(name:string,rows:Row[],cols:string[]) {const escape=(v:any)=>{let s=str(v);if(/^[\s]*[=+@\-]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"'};const blob=new Blob([[cols.join(","),...rows.map(r=>cols.map(c=>escape(r[c])).join(","))].join("\r\n")],{type:"text/csv;charset=utf-8"});const url=URL.createObjectURL(blob);const a=document.createElement("a");a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);}
+const registrationRequired = ["first_name","surname","date_of_birth","gender","postal_code","province"];
+function requiredRegistrationErrors(f: Record<string,string>): Record<string,string> {
+ const errors: Record<string,string> = {};
+ for (const key of registrationRequired) if (!f[key]?.trim()) errors[key] = "This field is required";
+ if (f.date_of_birth && f.date_of_birth > today()) errors.date_of_birth = "Date of birth cannot be in the future";
+ return errors;
+}
+export default function DashboardPage(){
+ const [registrationAttempted,setRegistrationAttempted] = useState(false);
+ const router=useRouter();const [ctx,setCtx]=useState<Row|null>(null);const [site,setSite]=useState("");const [mod,setMod]=useState<Module>("home");const [busy,setBusy]=useState(false);const [loading,setLoading]=useState(true);const [err,setErr]=useState("");const [msg,setMsg]=useState("");const [f,setF]=useState<Record<string,string>>({});const [q,setQ]=useState("");const [selected,setSelected]=useState("");const [rows,setRows]=useState<Record<string,Row[]>>({});const [history,setHistory]=useState<Row[]>([]);const [historyKey,setHistoryKey]=useState("");const [report,setReport]=useState<Row[]|null>(null);const [reportMonth,setReportMonth]=useState("");const [reorderQty,setReorderQty]=useState<Record<string,string>>({});const [receiptItems,setReceiptItems]=useState<Record<string,string>[]>([]);const [refresh,setRefresh]=useState(0);const request=useRef("");const lock=useRef(false);const [registrationReview,setRegistrationReview]=useState<{fingerprint:string;alreadyEpi:boolean}|null>(null);
+ function field(k:string,v:string){setF(o=>({...o,[k]:v}));}
+ function open(m:Module){if(lock.current)return;setRegistrationAttempted(false);setRegistrationReview(null);setMod(m);setF({});setQ("");setSelected("");setHistory([]);setHistoryKey("");setReport(null);setReceiptItems([]);setReorderQty({});setRows({});setErr("");setMsg("");request.current="";}
+ async function read(table:string,columns:string,siteScoped=true,extra?:{column:string,value:any}){let all:Row[]=[];for(let offset=0;;offset+=500){let query=supabase.from(table).select(columns);if(siteScoped)query=query.eq("site_id",site);if(extra)query=query.eq(extra.column,extra.value);const orderKey=table==="epi_patient_register"?"patient_id":table==="epi_patient_history"?"administration_id":table==="epi_stock_balance"||table==="epi_stock_received_summary"?"batch_id":table==="epi_open_vial_summary"?"vial_id":"id";const {data,error}=await query.order(orderKey).range(offset,offset+499);if(error)throw new Error(error.message);const page=(data||[]) as unknown as Row[];all=all.concat(page);if(page.length<500)return all;if(offset>=19500)throw new Error("Too many records; please request paginated server-side reporting.");}}
+ async function rpc(name:string,args:Row){const {data,error}=await supabase.rpc(name,args);if(error)throw new Error(error.message);return data;}
+ const action=(name:string,payload:Row)=>rpc("epi_clinical_action",{p_site_id:site,p_action:name,p_payload:payload});
+ useEffect(()=>{let cancel=false;(async()=>{try{const {data,error}=await supabase.auth.getUser();if(cancel)return;if(error||!data.user){router.replace("/login");return;}const c=await rpc("epi_get_dashboard_context",{});if(cancel)return;if(c?.status!=="SUCCESS")throw new Error(c?.message||"Clinical access denied");if(c.user?.is_super_admin!==false){router.replace("/admin/dashboard");return;}const sites=c.sites||[];if(!sites.length)throw new Error("No active service clinic assigned.");const saved=localStorage.getItem("epi_selected_site_id");setSite(sites.some((s:Row)=>s.id===saved)?saved!:sites[0].id);setCtx(c);}catch(e){if(!cancel)setErr(e instanceof Error?e.message:String(e));}finally{if(!cancel)setLoading(false);}})();return()=>{cancel=true}},[router]);
+ useEffect(()=>{if(!site||mod==="home"||mod==="register")return;let cancel=false;setLoading(true);setErr("");(async()=>{try{const result:Record<string,Row[]>={};const tasks:Promise<void>[]=[];const get=(key:string,table:string,columns:string,scope=true,extra?:{column:string,value:any})=>tasks.push(read(table,columns,scope,extra).then(v=>{result[key]=v;}));
+ if(["patients","administer","appointments"].includes(mod))get("patients","epi_patient_register","patient_id,patient_clinic_id,first_name,surname,date_of_birth,age_months,gender,mobile_number,caregiver_name,caregiver_surname,caregiver_mobile,road_to_health_number,allergies,medical_history");
+ if(["receive","reorder"].includes(mod))get("products","epi_products","id,name,icn,active,inventory_enabled,stock_unit,doses_per_unit",false,{column:"inventory_enabled",value:true});
+ if(mod==="administer")get("products","epi_products","id,name,icn,active,inventory_enabled,stock_unit,doses_per_unit,open_vial_minutes,vial_rules_verified,vial_rules_reference",false,{column:"inventory_enabled",value:true});
+ if(["balance","administer","vials","waste","transfer"].includes(mod))get("batches","epi_stock_balance","*");
+ if(["vials","administer"].includes(mod))get("vials","epi_open_vials","id,site_id,product_id,batch_id,total_doses,doses_remaining,discard_at,opened_at,session_end_at,status");
+ if(mod==="receive")get("received","epi_stock_received_summary","*");
+ if(mod==="appointments")get("appointments","epi_appointments","id,patient_id,appointment_date,dose_number,status,notes");
+ if(mod==="reorder"||mod==="transfer")get("requests","epi_clinic_requests","id,destination_site_id,product_id,batch_id,request_type,quantity,funding_source,notes,status,created_at",true,{column:"request_type",value:mod==="reorder"?"REORDER":"TRANSFER"});
+ if(mod==="transfer")get("sites","sites","id,site_name,city",false,{column:"is_active",value:true});
+ if(mod==="cold")get("temperature","epi_cold_chain_readings","id,equipment,temperature_c,notes,action_taken,recorded_at");
+ await Promise.all(tasks);if(!cancel)setRows(result);}catch(e){if(!cancel){setRows({});setErr(e instanceof Error?e.message:String(e));}}finally{if(!cancel)setLoading(false);}})();return()=>{cancel=true}},[site,mod,refresh]);
+ useEffect(()=>{setHistory([]);setHistoryKey("");if(!selected||!site||!["patients","administer"].includes(mod))return;let cancel=false;read("epi_patient_history","vaccine_name,dose_number,administration_date,administration_route,administration_site,batch_number,expiry_date,funding_source,next_appointment_date,healthcare_worker_name,clinical_notes",true,{column:"patient_id",value:selected}).then(v=>{if(!cancel){setHistory(v);setHistoryKey(`${site}:${selected}:${refresh}`);}}).catch(e=>{if(!cancel)setErr(e.message)});return()=>{cancel=true}},[selected,site,mod,refresh]);
+ const patients=rows.patients||[],batches=rows.batches||[],products=rows.products||[],vials=rows.vials||[];
+ const usable=batches.filter(b=>b.product_active===true&&b.expiry_date>=today()&&Number(b.available_units)>0);
+ // Catalogue visibility is independent of clinical eligibility. The existing RPC
+ // accepts vial/single products only; the current EPI catalogue uses these units for vaccines.
+ const vaccineProducts=products.filter(p=>["vial","single"].includes(p.stock_unit)).sort((a,b)=>str(a.name).localeCompare(str(b.name)));
+ const selectedVaccine=vaccineProducts.find(p=>p.id===f.vaccine_product_id);
+ const validVials=(b:Row)=>vials.filter(v=>v.batch_id===b.batch_id&&v.product_id===b.product_id&&v.site_id===site&&v.status==="OPEN"&&Number(v.doses_remaining)>0&&new Date(v.discard_at).getTime()>Date.now()&&(!["3201252","3203220"].includes(str(b.icn))||(v.session_end_at&&new Date(v.session_end_at).getTime()>Date.now())));
+ const rulesReady=(p:Row)=>Number(p.doses_per_unit)===1||(Number(p.doses_per_unit)>1&&p.vial_rules_verified===true&&Number(p.open_vial_minutes)>0&&str(p.vial_rules_reference).trim().length>0);
+ const eligibleBatches=(p:Row)=>p.active===true&&rulesReady(p)?batches.filter(b=>b.product_id===p.id&&b.site_id===site&&b.product_active===true&&b.expiry_date>=today()&&b.stock_unit===p.stock_unit&&Number(b.doses_per_unit)===Number(p.doses_per_unit)&&(Number(p.doses_per_unit)>1?validVials(b).length>0:Number(b.available_units)>0)):[];
+ function vaccineStatus(p:Row){
+  if(p.active!==true)return "Clinical activation pending";
+  if(!rulesReady(p))return "Vial protocol verification pending";
+  if(eligibleBatches(p).length)return "Available for screening";
+  const matching=batches.filter(b=>b.product_id===p.id&&b.site_id===site);
+  if(Number(p.doses_per_unit)>1&&matching.some(b=>b.product_active===true&&b.expiry_date>=today()&&Number(b.available_units)>0))return "Open an eligible vial first";
+  return matching.length?"No eligible stock / open vial":"No stock received at this clinic";
+ }
+ const vaccineBatches=selectedVaccine?eligibleBatches(selectedVaccine):[];
+ const selectedEligibleBatch=vaccineBatches.find(b=>b.batch_id===f.batch_id);
+ const canAdminister=()=>Boolean(selectedVaccine&&selectedEligibleBatch&&eligibleBatches(selectedVaccine).some(b=>b.batch_id===f.batch_id)&&(Number(selectedEligibleBatch.doses_per_unit)>1?validVials(selectedEligibleBatch).some(v=>v.id===f.vial_id):!f.vial_id));
+ const chosenBatch=batches.find(b=>b.batch_id===f.batch_id);const current=patients.find(p=>p.patient_id===selected);const searchResults=patients.filter(p=>Object.values(p).some(v=>str(v).toLowerCase().includes(q.toLowerCase())));
+ async function run(fn:()=>Promise<any>,success:string,clear=true){if(lock.current||loading)return;lock.current=true;setBusy(true);setErr("");setMsg("");try{const data=await fn();setMsg(success+(typeof data==="string"?` Reference: ${data}`:""));if(clear){setF({});setReceiptItems([]);setRefresh(n=>n+1);request.current="";}return data;}catch(e){setErr(e instanceof Error?e.message:String(e));}finally{lock.current=false;setBusy(false);}}
+ const submit=(e:FormEvent,fn:()=>Promise<any>,message:string,clear=true)=>{e.preventDefault();void run(fn,message,clear);};
+ const idKind = f.id_document_type || "none";
+ const idBirthDates = idKind === "sa_id" ? saIdBirthDates(f.id_number || "") : [];
+ function changePatientId(raw: string) {
+  const value = idKind === "sa_id" ? raw.replace(/\s/g, "") : raw;
+  if (idKind === "passport") { field("passport_number", value); return; }
+  setF(old => {
+   if ((old.id_number || "") === value) return old;
+   if (idKind !== "sa_id") return {...old, id_number:value};
+   const candidates = saIdBirthDates(value);
+   return {...old, id_number:value, date_of_birth: candidates.includes(old.date_of_birth) ? old.date_of_birth : candidates[0] || old.date_of_birth || "", dob_confirmed:""};
+  });
+ }
+ const registrationFingerprint=JSON.stringify([site,f]);
+ const reviewCurrent=registrationReview?.fingerprint===registrationFingerprint;
+ const needsAllergyDetails=Boolean(f.allergy_status && !["No known allergies","Unknown"].includes(f.allergy_status));
+ async function registerPatient(e: FormEvent) {
+  e.preventDefault();
+  setErr(""); setMsg("");
+  if (!validateRegistration(e.currentTarget as HTMLFormElement)) return;
+  const dob = f.date_of_birth || "";
+  if (!dob || dob > today()) {setErr("Enter a valid date of birth that is not in the future.");return;}
+  if (idKind === "sa_id" && f.id_number) {
+   if (!idBirthDates.length) {setErr("Enter a valid 13-digit South African ID number, or select birth certificate / other document if applicable.");return;}
+   if (!idBirthDates.includes(dob)) {setErr("The date of birth must match the date encoded in the ID number.");return;}
+   if (idBirthDates.length > 1 && f.dob_confirmed !== "yes") {setErr("Confirm the full birth year against the patient's identity document.");return;}
+  }
+  const allergyStatus = f.allergy_status || "Unknown";
+  if (!allergyOptions.includes(allergyStatus)) {setErr("Select a valid allergy option.");return;}
+  const patient:Record<string,string> = {...f, allergies: needsAllergyDetails ? `${allergyStatus}: ${f.allergy_details?.trim() || "Reaction details unknown"}` : allergyStatus};
+  for (const key of registrationRequired) patient[key] = patient[key].trim();
+  // One visible document field; maintain the existing database columns.
+  patient.id_number = idKind === "sa_id" || idKind === "birth_certificate" ? (f.id_number || "").trim() : "";
+  patient.passport_number = idKind === "passport" ? (f.passport_number || "").trim() : "";
+  delete patient.id_document_type;
+  delete patient.dob_confirmed;
+  delete patient.allergy_status;
+  delete patient.allergy_details;
+  delete patient.medical_history;
+  const result=await run(()=>rpc("epi_register_or_review_patient",{p_site_id:site,p_patient:patient,p_confirm_existing:reviewCurrent}),"",false);
+  if (!result) return;
+  if (result.status==="REVIEW") {
+   setRegistrationReview({fingerprint:registrationFingerprint,alreadyEpi:result.already_epi===true});
+   return;
+  }
+  if (!["NEW","ENROLLED","EXISTING"].includes(result.status) || typeof result.patient_id!=="string") {setErr("Unexpected registration response. Search patient records before retrying.");return;}
+  open("patients");
+  setSelected(result.patient_id);
+  setMsg(result.status==="NEW"?"Patient registered successfully.":result.status==="ENROLLED"?"Existing patient enrolled in EPI successfully.":"Existing EPI patient opened. No duplicate record created.");
+ }
+ const registrationErrors = mod === "register" && registrationAttempted ? requiredRegistrationErrors(f) : {};
+ const registrationError = (key:string) => registrationErrors[key];
+ const registrationStyle = (key:string):CSSProperties => ({...ctl,marginTop:6,...(registrationError(key)?{border:"2px solid #dc2626",background:"#fff7f7"}:{})});
+ const registrationHint = (key:string) => registrationError(key)?<small id={`reg-error-${key}`} style={{display:"block",marginTop:5,color:"#b91c1c",fontWeight:500}}>{registrationError(key)}</small>:null;
+ const requiredMark = (required:boolean) => mod==="register"&&required?<span style={{color:"#b91c1c"}} aria-hidden="true"> *</span>:null;
+ function validateRegistration(form:HTMLFormElement) {
+  setRegistrationAttempted(true);
+  const errors = requiredRegistrationErrors(f);
+  if (Object.keys(errors).length) {
+   setErr("Please complete all required fields highlighted in red.");
+   const first = form.querySelector<HTMLElement>(`[name="${Object.keys(errors)[0]}"]`);
+   first?.focus(); first?.scrollIntoView({block:"center",behavior:"smooth"});
+   return false;
+  }
+  // Preserve normal browser format checks (e.g. optional emails, if entered).
+  if (!form.reportValidity()) return false;
+  return true;
+ }
+ const input=(key:string,title:string,required=false,type="text",min?:string)=> <label key={key} style={{display:"block",fontSize:14,fontWeight:600}}>{title}{requiredMark(required)}<input name={key} style={registrationStyle(key)} aria-invalid={Boolean(registrationError(key))} aria-describedby={registrationError(key)?`reg-error-${key}`:undefined} type={dateFields.includes(key)?"date":type} required={required} value={f[key]||""} min={min} max={mod==="register"&&key==="date_of_birth"?today():undefined} step={type==="number"&&key==="temperature_c"?"0.1":type==="number"?"1":undefined} onChange={e=>field(key,e.target.value)}/>{registrationHint(key)}</label>;
+ const select=(key:string,title:string,options:{value:string,label:string}[],required=true,onChange?:(v:string)=>void)=><label style={{display:"block",fontSize:14,fontWeight:600}}>{title}{requiredMark(required)}<select name={key} style={registrationStyle(key)} aria-invalid={Boolean(registrationError(key))} aria-describedby={registrationError(key)?`reg-error-${key}`:undefined} required={required} value={f[key]||""} onChange={e=>{field(key,e.target.value);onChange?.(e.target.value);}}><option value="">Select {title.toLowerCase()}</option>{options.map(o=><option key={o.value} value={o.value}>{o.label}</option>)}</select>{registrationHint(key)}</label>;
+ const patientOpts=patients.map(p=>({value:p.patient_id,label:label(p)}));const batchOpts=(list:Row[])=>list.map(b=>({value:b.batch_id,label:batchLabel(b)}));const funding=[{value:"public",label:"Public"},{value:"private",label:"Private"}];
+ const save=(text:string)=><button style={{...button,marginTop:15,opacity:(busy||loading)?0.6:1}} disabled={busy||loading} type="submit">{busy?"Saving…":text}</button>;
+ const patientSearch= <><input style={ctl} placeholder="Search by patient name, clinic number or caregiver contact" value={q} onChange={e=>setQ(e.target.value)}/><div style={{maxHeight:280,overflowY:"auto",marginTop:12}}>{searchResults.map(p=><button type="button" key={p.patient_id} style={{...secondary,display:"block",width:"100%",textAlign:"left",marginBottom:5,background:selected===p.patient_id?"#ccebea":"#f1f6f6"}} onClick={()=>{setSelected(p.patient_id);request.current="";}}>{label(p)} · DOB {p.date_of_birth}</button>)}{!searchResults.length&&<p style={muted}>No matching EPI patients at this clinic.</p>}</div></>;
+ const patientDetails=current&&<div style={panel}><h3>{label(current)}</h3><p>Date of birth: {display(current.date_of_birth)} · Age: {patientAge(str(current.date_of_birth))}</p><p>Caregiver: {display(current.caregiver_name)} {str(current.caregiver_surname)} · {display(current.caregiver_mobile)}</p><p>Allergies: {display(current.allergies)} · Medical history: {display(current.medical_history)}</p><h3>Immunisation history</h3>{historyKey!==`${site}:${selected}:${refresh}`&&<p style={muted}>History is not yet available. Refresh if loading failed.</p>}<Table rows={historyKey===`${site}:${selected}:${refresh}`?history:[]} cols={["vaccine_name","dose_number","administration_date","administration_route","batch_number","funding_source","next_appointment_date","healthcare_worker_name"]}/></div>;
+ async function logout(){if(lock.current)return;const {error}=await supabase.auth.signOut({scope:"local"});if(error){setErr(error.message);return;}localStorage.removeItem("epi_selected_site_id");router.replace("/login");}
+ if(!ctx)return <main style={{padding:35}}>{err?<><p role="alert">{err}</p><button style={button} onClick={logout}>Return to login</button></>:"Verifying clinical access…"}</main>;
+ return <main style={{minHeight:"100vh",background:"#f5f8fa",color:"#183646",fontFamily:"Arial,sans-serif"}}><header style={{background:"white",padding:"20px 5%",display:"flex",alignItems:"center",justifyContent:"space-between"}}><h1 style={{margin:0,fontSize:28}}>DoseTrack <span style={{color:"#087e89"}}>EPI</span></h1><button type="button" style={button} onClick={logout} disabled={busy}>Sign Out</button></header><div style={{maxWidth:1400,margin:"auto",padding:24}}><section style={{...panel,background:"linear-gradient(135deg,#075762,#1599a7)",color:"white"}}><p style={{fontSize:12,letterSpacing:2}}>EXPANDED PROGRAMME ON IMMUNISATION</p><h1 style={{color:"white",fontSize:30}}>Healthcare Worker Dashboard</h1><p>Welcome, {ctx.user.full_name}</p><p>{str(ctx.user.professional_category).replace(/_/g," ")} · Approved account</p></section><section style={panel}><label>Selected Service Clinic<select style={{...ctl,marginTop:8}} value={site} disabled={busy} onChange={e=>{open("home");setSite(e.target.value);localStorage.setItem("epi_selected_site_id",e.target.value);setLoading(false);}}>{ctx.sites.map((s:Row)=><option key={s.id} value={s.id}>{s.site_name} — {s.city||s.province||""}</option>)}</select></label></section>
+ <p style={{...panel,background:"#fffbeb",color:"#854d0e"}}>Pilot testing only: use fictional patient records until shared patient access policies and vaccine protocols are verified.</p>{err&&<p role="alert" style={{...panel,color:"#9f1239",background:"#fff1f2"}}>{err}</p>}{msg&&<p role="status" style={{...panel,color:"#166534"}}>{msg}</p>}
+ {mod==="home"?<>{[["Patient and Clinical Services",clinical],["Vaccine Inventory Management",inventory]].map(([heading,items])=><section key={String(heading)} style={{marginBottom:30}}><h2>{heading as string}</h2><div style={grid}>{(items as readonly (readonly [Module,string,string,string])[]).map(([key,icon,title,desc])=><button type="button" key={key} onClick={()=>open(key)} style={{...panel,cursor:"pointer",textAlign:"left",color:"#183646",fontSize:16}}><div style={{fontSize:30}}>{icon}</div><h3>{title}</h3><p style={muted}>{desc}</p><span style={{color:"#087e89",fontSize:14,fontWeight:600}}>Open module →</span></button>)}</div></section>)}</>:<><div style={{display:"flex",gap:16,alignItems:"center",marginBottom:18}}><button type="button" style={secondary} disabled={busy} onClick={()=>{open("home");setLoading(false);}}>← Back to dashboard</button><h2>{modules.find(m=>m[0]===mod)?.[2]}</h2><button type="button" style={secondary} disabled={busy||loading} onClick={()=>setRefresh(n=>n+1)}>Refresh</button></div>{loading?<p>Loading clinic records…</p>:<fieldset disabled={busy} style={{border:0,padding:0,margin:0,minWidth:0}}>
+ {mod==="register"&&<form style={panel} onSubmit={registerPatient} noValidate autoComplete="off"><h3>Patient demographics</h3><p style={muted}>Search existing EPI patients first. ID, birth certificate and passport are optional. Fields marked * are required. Use test records until shared patient security has been reviewed.</p><div style={grid}>{input("first_name","First name",true)}{input("surname","Surname",true)}
+ <label style={{display:"block",fontSize:14,fontWeight:600}}>Identification type (optional)<select style={{...ctl,marginTop:6}} value={idKind} onChange={e=>{const value=e.target.value;setF(old=>({...old,id_document_type:value,id_number:"",passport_number:"",dob_confirmed:""}));}}><option value="none">No identification document</option><option value="sa_id">South African ID number</option><option value="birth_certificate">Birth certificate / other document</option><option value="passport">Passport</option></select></label>
+ {idKind!=="none"&&<label style={{display:"block",fontSize:14,fontWeight:600}}>{idKind==="sa_id"?"South African ID number":idKind==="passport"?"Passport number":"Birth certificate / other document number"} (optional)<input name={idKind==="passport"?"passport_number":"id_number"} style={{...ctl,marginTop:6}} type="text" inputMode={idKind==="sa_id"?"numeric":"text"} autoComplete="off" maxLength={idKind==="sa_id"?13:undefined} placeholder="Enter document number" value={(idKind==="passport"?f.passport_number:f.id_number)||""} onChange={e=>changePatientId(e.target.value)}/>{idKind==="sa_id"&&f.id_number&&<small style={{display:"block",marginTop:6,color:idBirthDates.length?"#087e89":"#9f1239"}}>{idBirthDates.length?"Date of birth derived from ID.":"Enter a valid 13-digit South African ID."}</small>}</label>}
+ <div style={{display:"block",fontSize:14,fontWeight:600}}><label htmlFor="patient-dob">Date of birth{requiredMark(true)}</label><input id="patient-dob" name="date_of_birth" style={registrationStyle("date_of_birth")} aria-invalid={Boolean(registrationError("date_of_birth"))} aria-describedby={registrationError("date_of_birth")?"reg-error-date_of_birth":undefined} type="date" required max={today()} value={f.date_of_birth||""} onChange={e=>setF(old=>({...old,date_of_birth:e.target.value,dob_confirmed:""}))}/>{registrationHint("date_of_birth")}{idBirthDates.length>1&&<span style={{display:"block",marginTop:8,fontSize:12,fontWeight:400,color:"#854d0e"}}>The ID does not identify the century. Confirm the full year; possible dates: {idBirthDates.join(" or ")}.<label style={{display:"block",marginTop:6}}><input type="checkbox" checked={f.dob_confirmed==="yes"} onChange={e=>field("dob_confirmed",e.target.checked?"yes":"")}/> Full date checked against the identity document</label></span>}</div>
+ <label style={{display:"block",fontSize:14,fontWeight:600}}>Age (automatically calculated)<output aria-live="polite" style={{...ctl,display:"block",marginTop:6,background:"#eef5f5",fontWeight:600}}>{patientAge(f.date_of_birth||"")}</output></label>
+ {select("gender","Gender",["Male","Female","Other","Unknown"].map(v=>({value:v,label:v})))}{input("mobile_number","Contact number")}{input("email","Email",false,"email")}{input("address","Address")}{input("suburb","Suburb")}{input("city","City")}{input("postal_code","Postal code",true)}{select("province","Province",["Eastern Cape","Free State","Gauteng","KwaZulu-Natal","Limpopo","Mpumalanga","Northern Cape","North West","Western Cape"].map(v=>({value:v,label:v})),true)}</div><h3>Caregiver and clinical information</h3><div style={grid}>{input("caregiver_name","Caregiver first name")}{input("caregiver_surname","Caregiver surname")}{select("caregiver_relationship","Relationship to patient",relationshipOptions.map(v=>({value:v,label:v})),false)}{input("caregiver_mobile","Caregiver mobile")}{input("caregiver_email","Caregiver email",false,"email")}{input("road_to_health_number","Road to Health number")}{select("allergy_status","Allergies",allergyOptions.map(v=>({value:v,label:v})),false,()=>field("allergy_details",""))}{needsAllergyDetails&&<label style={{display:"block",fontSize:14,fontWeight:600}}>Allergy details and previous reaction<textarea style={{...ctl,marginTop:6}} value={f.allergy_details||""} onChange={e=>field("allergy_details",e.target.value)} placeholder="Specify the allergen and known reaction"/></label>}</div>{reviewCurrent&&<div role="status" style={{...panel,background:"#fffbeb",color:"#854d0e",marginTop:16}}><h3>Existing patient found at this clinic</h3><p>{registrationReview?.alreadyEpi?"This patient already has an EPI record. Confirm the identity against the document before opening it. Existing data will not be overwritten.":"A matching shared patient record exists. Confirm the identity against the document and authorisation for EPI enrolment. Shared demographics will not be overwritten."}</p><button type="button" style={secondary} onClick={()=>setRegistrationReview(null)}>Cancel review</button></div>}{save(reviewCurrent?(registrationReview?.alreadyEpi?"Confirm identity and open record":"Confirm identity and enrol in EPI"):"Register patient")}</form>}
+ {(mod==="patients"||mod==="administer")&&<><div style={panel}>{patientSearch}</div>{patientDetails}{mod==="patients"&&current&&<button style={button} onClick={()=>{const p=selected;open("administer");setSelected(p);}}>Administer vaccine for selected patient</button>}</>}
+ {mod==="administer"&&current&&<form style={panel} onSubmit={e=>submit(e,()=>{if(!canAdminister()||historyKey!==`${site}:${selected}:${refresh}`)throw new Error("Select an eligible vaccine, batch and open vial if required; refresh stock and history before recording.");if(!request.current)request.current=crypto.randomUUID();return rpc("epi_administer_vaccine",{p_site_id:site,p_patient_id:selected,p_batch_id:f.batch_id,p_vial_id:f.vial_id||null,p_dose_number:Number(f.dose_number),p_route:f.route,p_administration_site:f.administration_site||null,p_consent:f.consent==="yes",p_screening_completed:f.screening==="yes",p_clinical_notes:f.notes||null,p_next_appointment_date:f.next_appointment_date||null,p_request_id:request.current})},"Vaccine administration recorded and stock updated.")}><h3>Record one administered dose</h3><p style={muted}>Confirm product, clinical eligibility, dose sequence, route and schedule using the approved protocol. If a save response is uncertain, check the patient history before starting another record. Multi-dose vaccines require a valid open vial. Do not use this screen to determine a clinical dose.</p><div style={{...panel,background:"#f8fbfc",padding:16}}><h4 style={{marginTop:0}}>EPI vaccine catalogue — clinic availability</h4><p style={muted}>All vaccine catalogue items are visible. Selecting a vaccine does not authorise its administration. Only an eligible batch and, where required, valid opened vial can be used.</p><Table rows={vaccineProducts.map(p=>({icn:p.icn,vaccine:p.name,unopened_stock:batches.filter(b=>b.product_id===p.id&&b.site_id===site&&b.expiry_date>=today()).reduce((n,b)=>n+Math.max(0,Number(b.closing_balance)||0),0),status:vaccineStatus(p)}))} cols={["icn","vaccine","unopened_stock","status"]}/></div><div style={grid}>{select("vaccine_product_id","Vaccine",vaccineProducts.map(p=>({value:p.id,label:`${p.name} · ${vaccineStatus(p)}`})),true,()=>{setF(o=>({...o,batch_id:"",vial_id:"",dose_number:"",route:"",administration_site:"",next_appointment_date:"",notes:"",consent:"",screening:""}));})}{selectedVaccine&&<p role="status" style={muted}>{vaccineStatus(selectedVaccine)}</p>}{selectedVaccine&&vaccineBatches.length>0&&select("batch_id","Batch number",batchOpts(vaccineBatches),true,()=>setF(o=>({...o,vial_id:"",consent:"",screening:""})))}{selectedEligibleBatch&&Number(selectedEligibleBatch.doses_per_unit)>1&&select("vial_id","Opened vial",validVials(selectedEligibleBatch).map(v=>({value:v.id,label:`${v.doses_remaining} doses · discard ${new Date(v.discard_at).toLocaleString("en-ZA",{timeZone:"Africa/Johannesburg"})}`})),true,()=>setF(o=>({...o,consent:"",screening:""})))}{input("dose_number","Dose number",true,"number","0")}{select("route","Administration route",["IM","SC","ID","Oral"].map(v=>({value:v,label:v})))}{input("administration_site","Administration site")}{input("next_appointment_date","Clinician-selected follow-up date",false,"date",today())}{input("notes","Clinical notes")}</div><p><label><input type="checkbox" required checked={f.consent==="yes"} onChange={e=>field("consent",e.target.checked?"yes":"")}/> Consent obtained</label></p><p><label><input type="checkbox" required checked={f.screening==="yes"} onChange={e=>field("screening",e.target.checked?"yes":"")}/> Clinical screening completed and product verified</label></p>{canAdminister()&&historyKey===`${site}:${selected}:${refresh}`?save("Record administered dose"):<p style={muted}>Recording is unavailable until an eligible batch, valid vial if required, and patient history are loaded.</p>}</form>}
+ {mod==="appointments"&&<><form style={panel} onSubmit={e=>submit(e,()=>action("appointment_create",{patient_id:f.patient_id,date:f.date,notes:f.notes}),"Appointment created.")}><h3>Book appointment</h3><div style={grid}>{select("patient_id","Patient",patientOpts)}{input("date","Appointment date",true,"date",today())}{input("notes","Notes")}</div>{save("Book appointment")}</form><div style={panel}><h3>Appointments</h3><Table rows={(rows.appointments||[]).map(r=>({...r,patient:patients.find(p=>p.patient_id===r.patient_id)?label(patients.find(p=>p.patient_id===r.patient_id)!):r.patient_id}))} cols={["patient","appointment_date","status","dose_number","notes"]}/><form onSubmit={e=>submit(e,()=>action(f.appointment_action,{id:f.appointment_id,date:f.new_date,notes:f.reason}),"Appointment updated.")}><div style={grid}>{select("appointment_id","Open appointment",(rows.appointments||[]).filter(r=>["SCHEDULED","RESCHEDULED"].includes(r.status)).map(r=>({value:r.id,label:`${r.appointment_date} · ${patients.find(p=>p.patient_id===r.patient_id)?.first_name||r.patient_id}`})))}{select("appointment_action","Action",[{value:"appointment_reschedule",label:"Reschedule"},{value:"appointment_cancel",label:"Cancel"},{value:"appointment_missed",label:"Mark missed"},{value:"appointment_complete",label:"Mark visit completed (does not record a vaccine)"}])}{f.appointment_action==="appointment_reschedule"&&<label>New date<input type="date" required min={today()} style={ctl} value={f.new_date||""} onChange={e=>field("new_date",e.target.value)}/></label>}{input("reason","Reason / visit notes",true)}</div>{save("Update appointment")}</form></div></>}
+ {mod==="receive"&&<><div style={panel}><h3>Stock Received — EPI order catalogue</h3><p style={muted}>ICN, description and stock unit are preloaded. Enter only the quantities actually received, batch numbers and expiry dates for the delivered products. Leave other rows blank. Add another batch if the same product has different lots.</p>
+ <form onSubmit={e=>submit(e,async()=>{
+  const items=receiptItems.filter(r=>r.batch_number?.trim()||r.expiry_date||r.quantity);
+  if(!items.length)throw new Error("Enter at least one delivered stock line.");
+  const seen=new Set<string>();
+  for(const r of items){
+   const p=products.find(p=>p.id===r.product_id);
+   if(!p?.inventory_enabled)throw new Error("A selected product is not approved for receipt.");
+   if(!r.batch_number?.trim()||!r.expiry_date||r.expiry_date<today()||!Number.isSafeInteger(Number(r.quantity))||Number(r.quantity)<=0||Number(r.quantity)>2147483647)throw new Error(`Complete a valid batch, expiry and positive whole quantity for ${p.name}.`);
+   const k=JSON.stringify([r.product_id,r.batch_number.trim()]);if(seen.has(k))throw new Error(`Duplicate batch for ${p.name}. Combine quantities on one row.`);seen.add(k);
+  }
+  if(!["public","private"].includes(f.funding_source)||!f.reference?.trim())throw new Error("Select a funding source and enter the delivery reference.");
+  return rpc("epi_receive_stock",{p_site_id:site,p_funding_source:f.funding_source,p_reference:f.reference.trim(),p_items:items.map(r=>({product_id:r.product_id,batch_number:r.batch_number.trim(),expiry_date:r.expiry_date,quantity:Number(r.quantity)}))});
+ },"Stock receipt saved.")}>
+ <div style={grid}>{select("funding_source","Funding source",funding)}{input("reference","Delivery / invoice reference",true)}</div>
+ <div style={{overflowX:"auto",marginTop:16}}><table style={{width:"100%",minWidth:900,borderCollapse:"collapse",fontSize:14}}><thead><tr>{["ICN number","Item description","Stock unit","Batch number","Expiry date","Quantity received",""].map((h,i)=><th key={i} style={{textAlign:"left",padding:10,background:"#075762",color:"white"}}>{h}</th>)}</tr></thead><tbody>
+ {[...products].sort((a,b)=>{const order=["3201252","999970U1422397","3203174","3203220","999970U2856894","3203131","3201783","3200868","3201333","3782468","3782522","3782523","3746704","3746712"];const rank=(p:Row)=>{const i=order.indexOf(p.icn);return i===-1?999:i;};return rank(a)-rank(b)||String(a.name).localeCompare(String(b.name));}).map(p=>{
+  const lines=receiptItems.filter(r=>r.product_id===p.id);const keys=["base",...lines.filter(r=>r.line_id!=="base").map(r=>r.line_id)];
+  return keys.map((key,i)=>{const line=lines.find(r=>r.line_id===key)||{};const touched=Boolean(line.batch_number?.trim()||line.expiry_date||line.quantity);const change=(k:string,v:string)=>setReceiptItems(old=>{const existing=old.find(r=>r.product_id===p.id&&r.line_id===key);return existing?old.map(r=>r.product_id===p.id&&r.line_id===key?{...r,[k]:v}:r):[...old,{product_id:p.id,line_id:key,batch_number:"",expiry_date:"",quantity:"",[k]:v}];});
+  return <tr key={`${p.id}:${key}`} style={{borderBottom:"1px solid #dce5e8",background:i%2?"#f4f9fa":"white"}}>
+   <td style={{padding:8,whiteSpace:"nowrap"}}>{p.icn||"—"}</td><td style={{padding:8,minWidth:200}}>{p.name}{Number(p.doses_per_unit)>1&&<div style={muted}>{p.doses_per_unit} nominal doses per vial</div>}</td><td style={{padding:8}}>{p.stock_unit}</td>
+   <td style={{padding:8}}><input aria-label={`${p.name} batch ${i+1}`} style={ctl} disabled={!p.inventory_enabled} required={touched} value={line.batch_number||""} onChange={e=>change("batch_number",e.target.value)}/></td>
+   <td style={{padding:8}}><input aria-label={`${p.name} expiry ${i+1}`} style={ctl} type="date" min={today()} disabled={!p.inventory_enabled} required={touched} value={line.expiry_date||""} onChange={e=>change("expiry_date",e.target.value)}/></td>
+   <td style={{padding:8,minWidth:120}}><input aria-label={`${p.name} quantity ${i+1}`} style={ctl} type="number" min="1" step="1" max="2147483647" disabled={!p.inventory_enabled} required={touched} value={line.quantity||""} onChange={e=>change("quantity",e.target.value)}/></td>
+   <td style={{padding:8,whiteSpace:"nowrap"}}>{i===0?<button type="button" style={secondary} disabled={!p.inventory_enabled} onClick={()=>setReceiptItems(old=>[...old,{product_id:p.id,line_id:crypto.randomUUID(),batch_number:"",expiry_date:"",quantity:""}])}>+ Batch</button>:<button type="button" style={secondary} onClick={()=>setReceiptItems(old=>old.filter(r=>!(r.product_id===p.id&&r.line_id===key)))}>Remove</button>}</td>
+  </tr>;});})}
+ </tbody></table></div>
+ {!products.length&&<p>No products found. Load the EPI catalogue in Supabase.</p>}
+ <p style={muted}>Quantities are stock units: for example, 5 BCG vials are 5 stock units (100 nominal doses). For tablets and capsules, enter individual units, not packs. Needle quantities are individual items.</p>
+ {save("Save stock receipt")}</form></div><div style={panel}><h3>Received stock by batch</h3><Table rows={(rows.received||[]).map(r=>({...r,icn:r.icn||products.find(p=>p.id===r.product_id)?.icn||products.find(p=>p.name===r.product_name)?.icn||"—"}))} cols={["icn","product_name","batch_number","expiry_date","funding_source","stock_unit","units_received","nominal_doses_received"]}/></div></>}
+ {mod==="balance"&&<div style={panel}><h3>Batch balances</h3><Table rows={batches} cols={["product_name","batch_number","expiry_date","funding_source","stock_unit","units_received","units_opened","units_used","units_wasted","closing_balance","available_units","stock_status"]}/><p style={muted}>Unopened units are not the same as usable doses in opened vials.</p></div>}
+ {mod==="vials"&&<><form style={panel} onSubmit={e=>submit(e,()=>{const needsSession=["3201252","3203220"].includes(String(chosenBatch?.icn||""));if(needsSession&&!f.session_end_at)throw new Error("Immunisation session end required.");return rpc("epi_open_vial_with_session",{p_batch_id:f.batch_id,p_session_end_at:needsSession?`${f.session_end_at}:00+02:00`:null});},"Vial opened.")}><h3>Open a multi-dose vial</h3><p style={muted}>Opening is blocked by Supabase unless validated discard rules and active stock exist.</p>{select("batch_id","Multi-dose batch",batchOpts(usable.filter(b=>b.stock_unit==="vial"&&Number(b.doses_per_unit)>1)),true,()=>field("session_end_at",""))}{["3201252","3203220"].includes(String(chosenBatch?.icn||""))&&input("session_end_at","Immunisation session end (South African time)",true,"datetime-local")}<p style={muted}>If a session ends early, or stock is compromised, close the vial immediately and record wastage. A future discard deadline does not establish clinical suitability.</p>{save("Open vial")}</form><div style={panel}><h3>Opened vials</h3><Table rows={vials.map(v=>({...v,product_name:batches.find(b=>b.batch_id===v.batch_id)?.product_name,batch_number:batches.find(b=>b.batch_id===v.batch_id)?.batch_number}))} cols={["product_name","batch_number","status","doses_remaining","opened_at","session_end_at","discard_at"]}/><form onSubmit={e=>submit(e,()=>rpc("epi_close_vial",{p_vial_id:f.vial_id,p_reason:f.reason}),"Vial closed; remaining doses recorded as wasted.")}><div style={grid}>{select("vial_id","Vial to close",vials.filter(v=>v.status==="OPEN").map(v=>({value:v.id,label:`${batches.find(b=>b.batch_id===v.batch_id)?.product_name||v.batch_id} · ${v.doses_remaining} remaining · ${v.opened_at}`})))}{input("reason","Reason for closure / discard",true)}</div>{save("Close vial and record remaining wastage")}</form></div></>}
+ {mod==="waste"&&<form style={panel} onSubmit={e=>submit(e,()=>action("waste",{batch_id:f.batch_id,quantity:Number(f.quantity),notes:f.notes}),"Unopened stock wastage recorded.")}><h3>Record unopened stock wastage</h3><p style={muted}>For open-vial dose wastage, use Open Vials. Quantities here are unopened stock units, including expired units.</p><div style={grid}>{select("batch_id","Stock batch",batchOpts(batches.filter(b=>Number(b.closing_balance)>0)))}{input("quantity","Units wasted",true,"number","1")}{input("notes","Reason",true)}</div>{save("Record wastage")}<Table rows={batches.filter(b=>Number(b.units_wasted)>0)} cols={["product_name","batch_number","stock_unit","units_wasted","closing_balance"]}/></form>}
+ {mod==="reorder"&&<form style={panel} onSubmit={e=>submit(e,async()=>{
+  const items=products.filter(p=>reorderQty[p.id]?.trim()).map(p=>({product:p,quantity:Number(reorderQty[p.id])}));
+  if(!["public","private"].includes(f.funding_source))throw new Error("Select a funding source.");
+  if(!f.notes?.trim())throw new Error("Enter the reason for the reorder.");
+  if(!items.length)throw new Error("Enter a quantity for at least one product.");
+  if(items.some(({product,quantity})=>!product.inventory_enabled||!Number.isInteger(quantity)||quantity<1||quantity>2147483647))throw new Error("Enter positive whole stock-unit quantities for inventory-enabled products.");
+  let saved=0;let failed="";
+  for(const {product,quantity} of items){
+   try{
+    const result=await action("reorder",{product_id:product.id,funding_source:f.funding_source,quantity,notes:f.notes.trim()});
+    if(result===false||(result&&typeof result==="object"&&(result.error||["ERROR","FAILED","FAILURE"].includes(String(result.status).toUpperCase()))))throw new Error(String(result?.message||result?.error||"Request rejected"));
+    saved++;setReorderQty(old=>{const next={...old};delete next[product.id];return next;});
+   }catch(error){failed=`${product.name}: ${error instanceof Error?error.message:String(error)}`;break;}
+  }
+  try{const requests=await read("epi_clinic_requests","id,destination_site_id,product_id,batch_id,request_type,quantity,funding_source,notes,status,created_at",true,{column:"request_type",value:"REORDER"});setRows(old=>({...old,requests}));}catch(error){if(!failed)failed=`Could not reload saved requests: ${error instanceof Error?error.message:String(error)}`;}
+  if(failed)throw new Error(`${saved} of ${items.length} requests acknowledged. ${failed}. Verify Saved requests (refresh if needed) before retrying any remaining rows, to avoid duplicates.`);
+  setF({});
+ },"Reorder requests saved; no stock moved.",false)}>
+ <h3>Stock Reorder — EPI order catalogue</h3><p style={muted}>Enter quantities only for products to order. Leave other rows blank. Each selected row creates a local request for review; no order is sent to KESS.</p>
+ <fieldset disabled={busy||loading} style={{border:0,padding:0,margin:0,minWidth:0}}>
+ <div style={grid}>{select("funding_source","Funding source",funding)}{input("notes","Reason / notes",true)}</div>
+ <div style={{overflowX:"auto",marginTop:16}}><table style={{width:"100%",minWidth:640,borderCollapse:"collapse",fontSize:14}}><thead><tr>{["ICN number","Item description","Stock unit","Quantity requested"].map(h=><th key={h} style={{textAlign:"left",padding:10,background:"#075762",color:"white"}}>{h}</th>)}</tr></thead><tbody>
+ {[...products].sort((a,b)=>{const order=["3201252","999970U1422397","3203174","3203220","999970U2856894","3203131","3201783","3200868","3201333","3782468","3782522","3782523","3746704","3746712"];const rank=(p:Row)=>{const i=order.indexOf(p.icn);return i===-1?999:i;};return rank(a)-rank(b)||String(a.name).localeCompare(String(b.name));}).map(p=><tr key={p.id} style={{borderBottom:"1px solid #dce5e8"}}><td style={{padding:8,whiteSpace:"nowrap"}}>{p.icn||"—"}</td><td style={{padding:8,minWidth:200}}>{p.name}{Number(p.doses_per_unit)>1&&<div style={muted}>{p.doses_per_unit} nominal doses per vial</div>}</td><td style={{padding:8}}>{p.stock_unit}</td><td style={{padding:8,minWidth:120}}><input aria-label={`${p.name} quantity requested`} style={ctl} type="number" min="1" step="1" max="2147483647" disabled={!p.inventory_enabled} value={reorderQty[p.id]||""} onChange={e=>setReorderQty(old=>({...old,[p.id]:e.target.value}))}/></td></tr>)}
+ </tbody></table></div>{!products.length&&<p>No inventory-enabled products found.</p>}
+ <p style={muted}>Enter stock units, not doses. For example, 5 BCG vials are 5 stock units (100 nominal doses).</p>{save("Save stock reorder")}</fieldset></form>}
+ {mod==="transfer"&&<form style={panel} onSubmit={e=>submit(e,()=>action(mod,{product_id:f.product_id,batch_id:f.batch_id,destination_site_id:f.destination_site_id,funding_source:f.funding_source,quantity:Number(f.quantity),notes:f.notes}),"Request saved; no stock moved.")}><h3>New transfer request</h3><p style={muted}>Request only. No stock is reserved, dispatched or received. Complete the approved transfer process before moving stock.</p><div style={grid}>{select("batch_id","Sending batch",batchOpts(usable))}{select("destination_site_id","Destination clinic",(rows.sites||[]).filter(s=>s.id!==site).map(s=>({value:s.id,label:`${s.site_name} · ${s.city||""}`})))}{input("quantity","Stock units requested",true,"number","1")}{input("notes","Reason / notes",true)}</div>{save("Save request")}</form>}
+ {(mod==="reorder"||mod==="transfer")&&<><div style={panel}><h3>Saved requests</h3><Table rows={(rows.requests||[]).map(r=>({...r,product:products.find(p=>p.id===r.product_id)?.name||batches.find(b=>b.product_id===r.product_id)?.product_name||r.product_id,destination:(rows.sites||[]).find(s=>s.id===r.destination_site_id)?.site_name}))} cols={["id","product","destination","quantity","funding_source","status","notes","created_at"]}/><form onSubmit={e=>submit(e,()=>action("cancel_request",{id:f.request_id}),"Request cancelled.")}>{select("request_id","Open request",(rows.requests||[]).filter(r=>r.status==="REQUESTED").map(r=>({value:r.id,label:`${r.created_at} · ${r.quantity} units · ${r.notes}`})))}{save("Cancel request")}</form></div></>}
+ {mod==="cold"&&<><form style={panel} onSubmit={e=>submit(e,()=>action("temperature",{equipment:f.equipment,temperature_c:f.temperature_c,notes:f.notes,action_taken:f.action_taken}),"Temperature reading recorded.")}><h3>Record cold-chain reading</h3><p style={muted}>Manual log only. Follow product-specific storage ranges and excursion/quarantine procedures; this module does not release stock or provide automatic alarms.</p><div style={grid}>{input("equipment","Fridge / equipment identifier",true)}{input("temperature_c","Temperature °C",true,"number")}{input("notes","Observations / excursion details")}{input("action_taken","Corrective action")}</div>{save("Save temperature reading")}</form><div style={panel}><Table rows={rows.temperature||[]} cols={["equipment","temperature_c","recorded_at","notes","action_taken"]}/></div></>}
+ {mod==="kess"&&<div style={panel}><h3>Monthly clinic stock and usage reconciliation</h3><p style={muted}>Draft reconciliation report; not a verified official KESS submission format. Stock units and doses are reported separately.</p><form onSubmit={e=>submit(e,async()=>{setReport(null);const month=f.month;const result=await action("kess",{month_start:`${month}-01`});setReport(Array.isArray(result)?result:[]);setReportMonth(month);},"Report generated.",false)}><label>Reporting month<input type="month" style={ctl} value={f.month||""} required onChange={e=>{field("month",e.target.value);setReport(null);}}/></label>{save("Run monthly report")}</form>{report!==null&&<><h4>{reportMonth} · {ctx.sites.find((s:Row)=>s.id===site)?.site_name}</h4><Table rows={report} cols={reportCols}/><button type="button" style={secondary} onClick={()=>downloadCsv(`EPI-clinic-${site}-${reportMonth}.csv`,report,reportCols)}>Export CSV</button></>}</div>}
+ </fieldset>}</>}
+ <footer style={{textAlign:"center",padding:20,color:"#64748b",fontSize:13}}>DoseTrack EPI | Secure Clinical Access</footer></div></main>;
+}
+const reportCols=["icn","product_name","stock_unit","funding_source","opening_units","opening_adjustments","received_units","transfer_in_units","transfer_out_units","opened_units","used_units","wasted_units","closing_units","doses_administered","open_vial_doses_wasted"];
