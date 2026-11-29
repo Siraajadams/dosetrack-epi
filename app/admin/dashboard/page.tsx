@@ -62,6 +62,8 @@ export default function AdminDashboardPage(){
   const [pendingAllocationId,setPendingAllocationId]=useState("");
   const [staffView,setStaffView]=useState<"approved"|"pending">("approved");
   const [stockDiag,setStockDiag]=useState<Record<string,number>|null>(null);
+  const [stockReady,setStockReady]=useState(false);
+  const [stockLoadedAt,setStockLoadedAt]=useState("");
   const [productEdit,setProductEdit]=useState<DataRow|null>(null);
   const [productName,setProductName]=useState("");
   const [productIcn,setProductIcn]=useState("");
@@ -130,7 +132,7 @@ export default function AdminDashboardPage(){
     setTab(next);setSearch("");setRows([]);setError("");setMessage("");setReviewId("");setVerified(false);setReason("");setEditId("");setClinic(blankClinic);setRegistrationEdit(null);setReportReady(false);setStaffId(preselectStaff);setSiteId("");setPendingAllocationId(pendingId);setStaffView("approved");setStockDiag(null);setProductEdit(null);
     if(next==="catalogue"||next==="stock"){
       setBusy(true);
-      try{setRows(await rpc(next) as DataRow[]);if(next==="stock")setStockDiag(await rpc("stock_diagnostics") as Record<string,number>);}catch(e){setError(e instanceof Error?e.message:"Unable to load module");}finally{setBusy(false);}
+      try{if(next==="stock"){setStockReady(false);setStockLoadedAt("");await refresh();}const result=await rpc(next);if(!Array.isArray(result))throw new Error("Unexpected module response");setRows(result as DataRow[]);if(next==="stock"){setStockLoadedAt(new Date().toLocaleString("en-ZA",{timeZone:"Africa/Johannesburg"}));setStockReady(true);setStockDiag(await rpc("stock_diagnostics") as Record<string,number>);}}catch(e){setError(e instanceof Error?e.message:"Unable to load module");}finally{setBusy(false);}
     }
   }
   async function mutate(action:string,payload:Record<string,unknown>,success:string){
@@ -184,7 +186,7 @@ export default function AdminDashboardPage(){
       </>:<>
         <div style={{...ui.row,marginBottom:16}}><button style={ui.secondary} disabled={busy} onClick={()=>void open("home")}>← Back to dashboard</button><h2>{current?.title}</h2></div>
         {busy&&<p role="status">Loading or saving…</p>}
-        {(tab==="staff"||tab==="roles"||tab==="clinics"||tab==="catalogue"||tab==="stock")&&<input style={{...ui.field,marginBottom:18}} value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search records" aria-label="Search records"/>}
+        {(tab==="staff"||tab==="roles"||tab==="clinics"||tab==="catalogue")&&<input style={{...ui.field,marginBottom:18}} value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search records" aria-label="Search records"/>}
         {tab==="staff"&&<section style={ui.panel}>
           <div style={ui.row}><button style={staffView==="approved"?ui.btn:ui.secondary} disabled={busy} onClick={()=>{setStaffView("approved");setRegistrationEdit(null);}}>Approved active ({approved.length})</button><button style={staffView==="pending"?ui.btn:ui.secondary} disabled={busy} onClick={()=>{setStaffView("pending");setRegistrationEdit(null);}}>Pending ({pending.length})</button></div><p style={ui.muted}>Rejected and inactive accounts are excluded. Historical records remain in Supabase.</p>
           {registrationEdit&&<form style={{...ui.panel,background:"#f0f9fa"}} onSubmit={saveRegistration}>
@@ -227,10 +229,7 @@ export default function AdminDashboardPage(){
           {!reportReady&&!busy&&<p style={ui.muted}>Select your month and reporting scope, then run the report.</p>}
           {reportMode!=="cold"&&<p style={ui.muted}>Usage is the quantity of recorded administrations during the selected calendar month (South African local time). This is not stock received, stock wasted, unique patients or population coverage. Clinics with no recorded administrations do not appear in the detail rows. Historical records use the clinic’s current province. No patient identifiers are returned.</p>}
         </section>}
-        {tab==="stock"&&<section style={ui.panel}>
-          <button style={ui.secondary} disabled={busy} onClick={()=>void open("stock")}>Refresh stock overview</button>
-          {stockDiag&&<><div style={ui.grid}>{[["Stock batches",stockDiag.batches],["Stock movements",stockDiag.movements],["Summary rows",stockDiag.summary_rows],["Active products",stockDiag.active_products]].map(([label,n])=><div key={label} style={ui.panel}><p style={ui.muted}>{label}</p><h2>{n}</h2></div>)}</div>{stockDiag.summary_rows===0&&<p role="status" style={ui.muted}>{stockDiag.batches===0&&stockDiag.movements===0?"No EPI stock batches or movements are recorded. Receive verified vaccine stock in the clinical portal before reporting balances.":"Stock records exist but the summary returns no rows. Check the stock summary view and reporting permissions before relying on these balances."}</p>}{stockDiag.active_products===0&&<p style={ui.muted}>No catalogue products are active. Clinical validation and activation are required before stock can be received.</p>}</>}
-<p style={ui.muted}>Stock quantities use each product’s stock unit. Nominal doses are not the same as usable doses in open vials.</p><Table columns={[["site_name","Clinic"],["province","Province"],["product_name","Vaccine"],["funding_source","Funding"],["stock_unit","Unit"],["closing_balance","Closing"],["available_units","Available"],["available_nominal_doses","Nominal doses"],["expired_units","Expired"],["expiring_units","Expiring"]]} rows={rows.filter(r=>match(String(r.site_name||""),String(r.product_name||""),String(r.province||"")))}/><button style={ui.secondary} disabled={busy||!rows.length} onClick={exportCsv}>Export stock CSV</button></section>}
+        {tab==="stock"&&<NationalStockOverview sites={directory.sites} rows={rows} busy={busy} ready={stockReady} loadedAt={stockLoadedAt} diagnostics={stockDiag} refresh={()=>void open("stock")}/>}
         {tab==="settings"&&<section style={ui.panel}><h3>Current configuration</h3><p>Signed-in administrator: {email}</p><p>Approved active healthcare workers: {approved.length}</p><p>Pending applications: {pending.length}</p><p>Active approved administrators: {directory.staff.filter(s=>s.is_admin&&s.is_active&&s.approval_status==="approved").length}</p><p>Active clinic records: {activeSites.length}</p><p>Clinical portal: <a href="/dashboard">/dashboard</a></p><p>Authentication, staff and clinics: shared DoseTrack records</p><p>EPI clinical records and stock: separate EPI tables</p><p style={ui.muted}>Configuration summary. No credentials or privileged role settings are exposed.</p><button style={ui.secondary} disabled={busy} onClick={async()=>{setBusy(true);setError("");setMessage("");try{await refresh();setMessage("Configuration refreshed.");}catch(e){setError(e instanceof Error?e.message:"Refresh failed");}finally{setBusy(false);}}}>Refresh configuration</button></section>}
       </>}
       <footer style={{...ui.muted,textAlign:"center",padding:20}}>DoseTrack EPI | National Administration</footer>
@@ -296,4 +295,84 @@ function AdminAnalytics({mode,rows,month,province,clinic,groupBy}:{mode:Exclude<
  {mode==="cold"?<><div style={ui.grid}>{adminStatuses.map(x=><div key={x} style={ui.panel}><p>{x}</p><h2 style={{color:x==="Normal"?"#15803d":x==="Overheating"||x==="Freezing risk"?"#b91c1c":"#92400e"}}>{coldRows.filter(r=>r.status===x).length}</h2></div>)}</div><p style={ui.muted}>Manual refrigerator readings; 2–8°C is the standard monitoring range. Product-specific protocols take precedence. Excursion counts are readings, not separate incidents. No automatic quarantine, release or alarms. Review observations before exporting; do not distribute personal information.</p></>:<><div style={ui.grid}><div style={ui.panel}><p>Administered quantities in selected month</p><h2>{total.toLocaleString("en-ZA")}</h2></div><div style={ui.panel}><p>Administration records</p><h2>{current.reduce((n,r)=>n+nval(r.administration_records),0).toLocaleString("en-ZA")}</h2></div></div><p style={ui.muted}>Age on administration date. Weeks: days 1–7, 8–14, 15–21, 22–28, 29–end. Draft KESS format; verify official definitions. No unique patient or coverage counts.</p></>}
  {isTrend&&<div style={{marginBottom:20}}>{monthlyTotals.map(({m,n})=><div key={m} style={{display:"grid",gridTemplateColumns:"80px 1fr 70px",gap:8,margin:"8px 0",alignItems:"center"}}><span>{m}</span><div style={{background:"#e2e8f0",height:16,borderRadius:4}}><div style={{height:16,width:`${100*n/peak}%`,background:"#087e89",borderRadius:4}}/></div><strong>{n}</strong></div>)}</div>}
  <Table columns={columns} rows={tableRows}/><div style={{...ui.row,marginTop:18}}><button type="button" style={ui.secondary} disabled={!tableRows.length} onClick={()=>adminReportCsv(`EPI-national-${month}-${mode}.csv`,tableRows,columns,metadata)}>Export Excel-compatible CSV</button><button type="button" style={ui.secondary} disabled={!tableRows.length} onClick={printReport}>Print / Save PDF</button></div></div>;
+}
+
+// Read-only stock overview. All records originate from the existing admin-only RPC.
+const stockColumns:[string,string][]=[['site_name','Clinic'],['province','Province'],['product_name','Product'],['funding_source','Funding'],['stock_unit','Unit'],['closing_balance','Closing'],['available_units','Available'],['available_nominal_doses','Nominal doses'],['expired_units','Expired'],['expiring_units','Expiring'],['availability_status','Availability'],['expiry_status','Expiry']];
+const comparisonColumns:[string,string][]=[['site_name','Clinic'],['province','Province'],['record_status','Records'],['lines','Matching stock lines'],['available_lines','Available'],['low_lines','Low stock'],['out_lines','Out of stock'],['unavailable_lines','Unavailable'],['review_lines','Review'],['expiring_lines','Expiring'],['expired_lines','Expired']];
+function stockNumber(x:DataRow[string]|undefined):number|null {
+  if(typeof x!=='number'&&typeof x!=='string')return null;
+  if(typeof x==='string'&&!x.trim())return null;
+  const n=Number(x);return Number.isFinite(n)?n:null;
+}
+function stockStatus(r:DataRow,low:number):string {
+  const a=stockNumber(r.available_units), c=stockNumber(r.closing_balance);
+  if(a===null||c===null||a<0||c<0||a>c)return 'Review balance';
+  if(a===0)return c===0?'Out of stock':'Stock unavailable';
+  return a<=low?'Low stock':'Available';
+}
+function expiryStatus(r:DataRow):string {
+  const expired=stockNumber(r.expired_units),expiring=stockNumber(r.expiring_units);
+  if(expired===null||expiring===null||expired<0||expiring<0)return 'Review expiry';
+  return expired>0&&expiring>0?'Expired + expiring':expired>0?'Expired':expiring>0?'Expiring':'No expiry flags';
+}
+function stockCsv(rows:DataRow[],columns:[string,string][],filename:string){
+  const quote=(x:unknown)=>{let s=String(x??'');if(typeof x!=='number'&&/^[\s]*[=+\-@\t\r]/.test(s))s="'"+s;return '"'+s.replace(/"/g,'""')+'"';};
+  const csv=[columns.map(([,label])=>quote(label)).join(','),...rows.map(r=>columns.map(([k])=>quote(r[k])).join(','))].join('\r\n');
+  const url=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));const a=document.createElement('a');a.href=url;a.download=filename;a.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+function NationalStockOverview({sites,rows,busy,ready,loadedAt,diagnostics,refresh}:{sites:Clinic[];rows:DataRow[];busy:boolean;ready:boolean;loadedAt:string;diagnostics:Record<string,number>|null;refresh:()=>void}){
+  const [province,setProvince]=useState('');
+  const [mode,setMode]=useState<'all'|'single'|'multiple'>('all');
+  const [chosen,setChosen]=useState<string[]>([]);
+  const [clinicQuery,setClinicQuery]=useState('');
+  const [product,setProduct]=useState('');
+  const [funding,setFunding]=useState('');
+  const [status,setStatus]=useState('');
+  const [threshold,setThreshold]=useState(5);
+  const [view,setView]=useState<'detail'|'compare'>('detail');
+  const provinceOf=(s:Clinic)=>s.province?.trim()||'Not recorded';
+  const provinceOptions=Array.from(new Set(sites.map(provinceOf))).sort();
+  const eligible=sites.filter(s=>!province||provinceOf(s)===province).sort((a,b)=>a.site_name.localeCompare(b.site_name));
+  const eligibleIds=new Set(eligible.map(s=>s.id));
+  const effective=mode==='all'?eligible.map(s=>s.id):chosen.filter(id=>eligibleIds.has(id));
+  const selection=new Set(effective);
+  const scoped=rows.filter(r=>selection.has(String(r.site_id)));
+  const products=Array.from(new Set(scoped.map(r=>String(r.product_name??'')).filter(Boolean))).sort();
+  const filtered=scoped.map(r=>({...r,availability_status:stockStatus(r,threshold),expiry_status:expiryStatus(r)} as DataRow)).filter(r=>(!product||r.product_name===product)&&(!funding||String(r.funding_source??'').toLowerCase()===funding)&&(!status||r.availability_status===status||(status==='Expiring stock'&&(stockNumber(r.expiring_units)??0)>0)||(status==='Expired stock'&&(stockNumber(r.expired_units)??0)>0)||(status==='Review expiry'&&r.expiry_status==='Review expiry')));
+  const bySite=new Map<string,DataRow[]>();for(const r of filtered){const id=String(r.site_id);const a=bySite.get(id)||[];a.push(r);bySite.set(id,a);}
+  const recorded=new Set(scoped.map(r=>String(r.site_id)));
+  const count=(a:DataRow[],s:string)=>a.filter(r=>r.availability_status===s).length;
+  const compare:DataRow[]=eligible.filter(s=>selection.has(s.id)).map(s=>{const a=bySite.get(s.id)||[];return {site_id:s.id,site_name:s.site_name,province:provinceOf(s),record_status:!recorded.has(s.id)?'No stock records':a.length?'Matching records':'No matching records',lines:a.length,available_lines:count(a,'Available'),low_lines:count(a,'Low stock'),out_lines:count(a,'Out of stock'),unavailable_lines:count(a,'Stock unavailable'),review_lines:count(a,'Review balance'),expiring_lines:a.filter(r=>(stockNumber(r.expiring_units)??0)>0).length,expired_lines:a.filter(r=>(stockNumber(r.expired_units)??0)>0).length};});
+  const visibleClinics=eligible.filter(s=>`${s.site_name} ${provinceOf(s)} ${s.city||''}`.toLowerCase().includes(clinicQuery.toLowerCase()));
+  const unmatched=rows.filter(r=>!sites.some(s=>s.id===String(r.site_id))).length;
+  const reset=()=>{setProvince('');setMode('all');setChosen([]);setClinicQuery('');setProduct('');setFunding('');setStatus('');setThreshold(5);setView('detail');};
+  const output=view==='detail'?filtered:compare;
+  const cols=view==='detail'?stockColumns:comparisonColumns;
+  return <section className="epi-stock-print" style={ui.panel}>
+    <style>{`@media print { body * {visibility:hidden;} .epi-stock-print,.epi-stock-print * {visibility:visible;} .epi-stock-print {position:absolute;left:0;top:0;width:100%;box-sizing:border-box;} .epi-stock-print .stock-controls {display:none!important;} .epi-stock-print table {font-size:10px!important;} .epi-stock-print td,.epi-stock-print th {padding:4px!important;} }`}</style>
+    <h3>National stock monitoring</h3><p style={ui.muted}>Current stock snapshot by clinic, product and funding source. This is not a historical monthly reconciliation.</p>
+    <div className="stock-controls"><div style={ui.row}><button type="button" style={ui.secondary} disabled={busy} onClick={refresh}>Refresh stock overview</button><button type="button" style={ui.secondary} disabled={busy} onClick={reset}>Reset filters</button></div>
+    <fieldset disabled={busy} style={{border:0,padding:0,margin:0,minWidth:0}}>
+      <div style={{...ui.grid,marginBottom:12}}><label><span style={ui.label}>Province</span><select style={ui.field} value={province} onChange={e=>{setProvince(e.target.value);setChosen([]);setClinicQuery('');setProduct('');}}><option value="">All provinces</option>{provinceOptions.map(p=><option key={p}>{p}</option>)}</select></label>
+      <label><span style={ui.label}>Clinic selection</span><select style={ui.field} value={mode} onChange={e=>{const m=e.target.value as typeof mode;setMode(m);setChosen(m==='single'&&effective.length===1?effective:m==='multiple'&&mode==='single'?effective:[]);setProduct('');}}><option value="all">All clinics in selected province(s)</option><option value="single">Single clinic</option><option value="multiple">Multiple clinics</option></select></label>
+      {mode==='single'&&<label><span style={ui.label}>Select clinic</span><select style={ui.field} value={effective[0]||''} onChange={e=>{setChosen(e.target.value?[e.target.value]:[]);setProduct('');}}><option value="">Choose clinic</option>{eligible.map(s=><option key={s.id} value={s.id}>{s.site_name} — {provinceOf(s)}{s.is_active?'':' (inactive)'}</option>)}</select></label>}</div>
+      {mode==='multiple'&&<div style={{...ui.panel,background:'#f8fafc'}}><label><span style={ui.label}>Search clinics</span><input style={ui.field} value={clinicQuery} onChange={e=>setClinicQuery(e.target.value)} placeholder="Search clinic, city or province"/></label><div style={{...ui.row,margin:'12px 0'}}><button type="button" style={ui.secondary} onClick={()=>{setChosen(eligible.map(s=>s.id));setProduct('');}}>Select all in scope</button><button type="button" style={ui.secondary} onClick={()=>{setChosen(old=>Array.from(new Set([...old,...visibleClinics.map(s=>s.id)])));setProduct('');}}>Select search results</button><button type="button" style={ui.secondary} onClick={()=>{setChosen([]);setProduct('');}}>Clear selection</button></div><div style={{maxHeight:220,overflowY:'auto'}}>{visibleClinics.map(s=><label key={s.id} style={{display:'block',padding:8,borderBottom:'1px solid #e2e8f0'}}><input type="checkbox" checked={selection.has(s.id)} onChange={e=>{const checked=e.target.checked;setChosen(old=>checked?Array.from(new Set([...old,s.id])):old.filter(id=>id!==s.id));setProduct('');}}/> {s.site_name} — {provinceOf(s)}{s.is_active?'':' (inactive)'}</label>)}{!visibleClinics.length&&<p>No matching clinics.</p>}</div></div>}
+      <div style={ui.grid}><label><span style={ui.label}>Vaccine / product</span><select style={ui.field} value={product} onChange={e=>setProduct(e.target.value)}><option value="">All products with stock records</option>{products.map(p=><option key={p}>{p}</option>)}{product&&!products.includes(product)&&<option value={product}>{product} (no records)</option>}</select></label>
+      <label><span style={ui.label}>Funding source</span><select style={ui.field} value={funding} onChange={e=>setFunding(e.target.value)}><option value="">All funding sources</option><option value="public">Public</option><option value="private">Private</option></select></label>
+      <label><span style={ui.label}>Stock status</span><select style={ui.field} value={status} onChange={e=>setStatus(e.target.value)}><option value="">All statuses</option>{['Available','Low stock','Out of stock','Stock unavailable','Expiring stock','Expired stock','Review balance','Review expiry'].map(s=><option key={s}>{s}</option>)}</select></label>
+      <label><span style={ui.label}>Low-stock threshold (stock units)</span><input type="number" min={0} max={1000000} step={1} style={ui.field} value={threshold} onChange={e=>{const n=Number(e.target.value);if(Number.isInteger(n)&&n>=0&&n<=1000000)setThreshold(n);}}/></label>
+      <label><span style={ui.label}>Display</span><select style={ui.field} value={view} onChange={e=>setView(e.target.value as typeof view)}><option value="detail">Detailed stock balances</option><option value="compare">Clinic comparison</option></select></label></div>
+    </fieldset></div>
+    <p style={ui.muted}><strong>{effective.length} clinics selected</strong> | {province||'All provinces'} | {product||'All products'} | {funding||'All funding'} | {status||'All statuses'} | Low stock: {threshold===0?'disabled':`1–${threshold} units`}</p>
+    {busy&&<p role="status">Loading current stock…</p>}
+    {!busy&&!ready&&<p role="alert">Stock data has not loaded successfully. Refresh before using this report.</p>}
+    {ready&&!busy&&<><p style={ui.muted}>Snapshot fetched: {loadedAt}</p>{!effective.length?<p role="status">Select at least one clinic. No records or export are shown for an empty selection.</p>:<>
+    <div style={ui.grid}>{[['Selected clinics',effective.length],['Clinics with stock records',recorded.size],['Clinics without stock records',effective.length-recorded.size],['Matching stock lines',filtered.length],['Low-stock lines',count(filtered,'Low stock')],['Out-of-stock lines',count(filtered,'Out of stock')],['Unavailable lines',count(filtered,'Stock unavailable')],['Expiring lines',filtered.filter(r=>(stockNumber(r.expiring_units)??0)>0).length],['Expired lines',filtered.filter(r=>(stockNumber(r.expired_units)??0)>0).length]].map(([label,n])=><div key={label} style={{...ui.panel,margin:0}}><p style={ui.muted}>{label}</p><h2 style={{margin:'6px 0'}}>{n}</h2></div>)}</div>
+    {view==='detail'&&compare.some(r=>r.record_status==='No stock records')&&<p style={ui.muted}>No stock records: {compare.filter(r=>r.record_status==='No stock records').map(r=>r.site_name).join(', ')}. This is not evidence of zero stock.</p>}
+    <Table columns={cols} rows={output}/><p style={ui.muted}>Counts refer to stock lines, not doses or patients. Stock units are never summed across unlike products. Low stock is a configurable screening threshold, not a reorder recommendation. Expiry flags come from the existing summary. Nominal doses exclude usable-dose estimates for opened vials.</p>
+    <div className="stock-controls" style={ui.row}><button type="button" style={ui.btn} disabled={!output.length} onClick={()=>stockCsv(output,cols,`epi-stock-${view}-${dateToday()}-${effective.length}-clinics.csv`)}>Export selected {view==='detail'?'stock':'comparison'} CSV</button><button type="button" style={ui.secondary} onClick={()=>window.print()}>Print / Save PDF</button></div></>}
+    {unmatched>0&&<p role="alert">{unmatched} stock lines could not be matched to the clinic directory and are excluded. Refresh and check clinic identifiers.</p>}
+    {diagnostics&&<details className="stock-controls" style={{marginTop:20}}><summary>National database diagnostics (unfiltered)</summary><p style={ui.muted}>Stock batches: {diagnostics.batches} | Movements: {diagnostics.movements} | Summary rows: {diagnostics.summary_rows} | Active products: {diagnostics.active_products}</p>{diagnostics.summary_rows!==rows.length&&<p role="alert">Summary row count differs from the loaded snapshot. Refresh and investigate if the difference persists.</p>}</details>}</>}
+  </section>;
 }
