@@ -1,0 +1,18 @@
+.main { max-width: 1080px; margin: auto; padding: clamp(16px, 4vw, 48px); color: #183646; }
+.header { padding: clamp(16px, 4vw, 32px); border-radius: 16px; background: #105f67; color: white; }
+.header h1 { margin: 8px 0; }
+.header p { margin: 0; }
+.card { margin-top: 18px; background: white; border: 1px solid #dce7e9; border-radius: 16px; padding: clamp(14px, 3vw, 24px); }
+.card h2 { margin-top: 0; }
+.legend { list-style: none; padding: 0; display: flex; gap: 8px; flex-wrap: wrap; }
+.legend li, .badge { display: inline-block; padding: 5px 10px; border-radius: 12px; font-size: .9rem; font-weight: 650; }
+.upcoming, .due { background: #dcf4e6; color: #175e39; }
+.orange { background: #ffead1; color: #85460a; }
+.red { background: #fce1e4; color: #912438; }
+.recorded { background: #e0ecff; color: #244975; }
+.review { background: #edf1f4; color: #344451; }
+.tableWrap { overflow-x: auto; }
+.table { width: 100%; border-collapse: collapse; text-align: left; }
+.table th, .table td { padding: 12px; border-bottom: 1px solid #e5ecee; }
+.table thead { background: #f0f6f7; }
+.table td { white-space: nowrap; }
